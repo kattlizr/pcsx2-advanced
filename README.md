@@ -2,6 +2,8 @@
 
 PCSX2 Advanced is an experimental fork of [PCSX2-reliquary](https://github.com/DiscoStarslayer/pcsx2-reliquary) focused on properly modeling security flows, PlayStation 2 arcade hardware, and accuracy focused compatibility work.
 
+Current goal: make full TLB emulation
+
 <!-- TOC -->
 * [Feature overview](#feature-overview)
 * [Getting started](#getting-started)
