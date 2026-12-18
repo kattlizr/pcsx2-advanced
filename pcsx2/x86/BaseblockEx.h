@@ -218,6 +218,7 @@ public:
 	}
 
 	void Link(u32 pc, s32* jumpptr);
+	void UnlinkRange(u32 startpc, u32 size, uptr dispatcher);
 
 	__fi void Reset()
 	{
@@ -227,23 +228,40 @@ public:
 };
 
 #define PC_GETBLOCK_(x, reclut) ((BASEBLOCK*)(reclut[((u32)(x)) >> 16] + (x) * (sizeof(BASEBLOCK) / 4)))
+#define PC_GETBLOCK_4K_(x, reclut) ((BASEBLOCK*)(reclut[((u32)(x)) >> 12] + (x) * (sizeof(BASEBLOCK) / 4)))
 
 /**
- * Add a page to the recompiler lookup table
+ * Add a 64 KiB page to the recompiler lookup table.
  *
- * Will associate `reclut[pagebase + pageidx]` with `mapbase[mappage << 14]`
- * Will associate `hwlut[pagebase + pageidx]` with `pageidx << 16`
+ * Will associate `reclut[pagebase + pageidx]` with `mapbase[mappage << 14]`.
  */
 static inline void recLUT_SetPage(uptr reclut[0x10000], u32 hwlut[0x10000],
-                                  BASEBLOCK* mapbase, uint pagebase, uint pageidx, uint mappage)
+								  BASEBLOCK* mapbase, uint pagebase, uint pageidx, uint mappage)
 {
-	// this value is in 64k pages!
-	uint page = pagebase + pageidx;
+	const uint page = pagebase + pageidx;
 
 	pxAssert(page < 0x10000);
 	reclut[page] = (uptr)&mapbase[((s32)mappage - (s32)page) << 14];
 	if (hwlut)
 		hwlut[page] = 0u - (pagebase << 16);
+}
+
+/**
+ * Add a 4 KiB page to the EE recompiler lookup table.
+ * The recompiler block map and canonical hardware address can use different page indices.
+ */
+static inline void recLUT_SetPage4K(uptr reclut[0x100000], u32 hwlut[0x100000],
+									BASEBLOCK* mapbase, uint pagebase, uint pageidx,
+									uint mappage, uint hwpage)
+{
+	const uint page = pagebase + pageidx;
+	pxAssert(page < 0x100000);
+
+	const sptr block_offset = (static_cast<sptr>(mappage) - static_cast<sptr>(page)) *
+		(0x1000 * (sizeof(BASEBLOCK) / 4));
+	reclut[page] = static_cast<uptr>(static_cast<sptr>(reinterpret_cast<uptr>(mapbase)) + block_offset);
+	if (hwlut)
+		hwlut[page] = (hwpage - page) << 12;
 }
 
 static_assert(sizeof(BASEBLOCK) == 8, "BASEBLOCK is not 8 bytes");

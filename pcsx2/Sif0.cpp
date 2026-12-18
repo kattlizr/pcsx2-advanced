@@ -7,6 +7,7 @@
 #include "Common.h"
 #include "Sif.h"
 #include "IopHw.h"
+#include "vtlb.h"
 
 _sif sif0;
 
@@ -30,14 +31,42 @@ static __fi bool WriteFifoToEE()
 	//SIF_LOG(" EE SIF doing transfer %04Xqw to %08X", readSize, sif0ch.madr);
 	SIF_LOG("Write Fifo to EE: ----------- %lX of %lX", readSize << 2, sif0ch.qwc << 2);
 
-	ptag = sif0ch.getAddr(sif0ch.madr, DMAC_SIF0, true);
-	if (ptag == NULL)
+	const u32 transfer_size = static_cast<u32>(readSize) << 4;
+	const u32 transfer_addr = sif0ch.madr & ~0xFu;
+	const bool tlb_segment = (transfer_addr < 0x80000000 || transfer_addr >= 0xc0000000);
+	if (tlb_segment)
 	{
-		DevCon.Warning("Write Fifo to EE: ptag == NULL");
-		return false;
-	}
+		if (!vtlb_IsVirtualWriteMapped(transfer_addr, transfer_size))
+		{
+			DevCon.Error("Write Fifo to EE: TLB destination is unmapped or read-only at %08X", transfer_addr);
+			return false;
+		}
 
-	sif0.fifo.read((u32*)ptag, readSize << 2);
+		alignas(16) u32 transfer_buffer[FIFO_SIF_W];
+		sif0.fifo.read(transfer_buffer, readSize << 2);
+		if (!vtlb_memSafeWriteBytes(transfer_addr, transfer_buffer, transfer_size))
+		{
+			DevCon.Error("Write Fifo to EE: TLB destination became unavailable at %08X", transfer_addr);
+			return false;
+		}
+	}
+	else
+	{
+		ptag = sif0ch.getAddr(sif0ch.madr, DMAC_SIF0, true);
+		if (ptag == NULL)
+		{
+			DevCon.Warning("Write Fifo to EE: ptag == NULL");
+			return false;
+		}
+		if ((reinterpret_cast<uptr>(ptag) & 0xFu) != 0)
+		{
+			DevCon.Error("Write Fifo to EE: dmaGetAddr returned an unaligned host pointer %p", ptag);
+			throwBusError("SIF0 invalid DMA destination");
+			return false;
+		}
+
+		sif0.fifo.read(reinterpret_cast<u32*>(ptag), readSize << 2);
+	}
 
 	// Clearing handled by vtlb memory protection and manual blocks.
 	//Cpu->Clear(sif0ch.madr, readSize*4);

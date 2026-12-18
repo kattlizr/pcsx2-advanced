@@ -28,6 +28,24 @@ void WriteCP0Status(u32 value)
 	cpuSetNextEventDelta(4);
 }
 
+void WriteCP0EntryHi(u32 value)
+{
+	const u32 old_asid = cpuRegs.CP0.n.EntryHi & 0xff;
+	if (old_asid == (value & 0xff))
+	{
+		cpuRegs.CP0.n.EntryHi = value;
+		return;
+	}
+
+	for (int i = 0; i < 48; i++)
+		UnmapTLB(tlb[i], i, false);
+	cpuRegs.CP0.n.EntryHi = value;
+	for (int i = 0; i < 48; i++)
+		MapTLB(tlb[i], i);
+	if (Cpu->Reset)
+		Cpu->Reset();
+}
+
 void WriteCP0Config(u32 value)
 {
 	// Protect the read-only ICacheSize (IC) and DataCacheSize (DC) bits
@@ -231,6 +249,9 @@ void MapTLB(const tlbs& t, int i)
 	u32 mask, addr;
 	u32 saddr, eaddr;
 
+	if (!t.isGlobal() && t.EntryHi.ASID != (cpuRegs.CP0.n.EntryHi & 0xff))
+		return;
+
 	COP0_LOG("MAP TLB %d: 0x%08X-> [0x%08X 0x%08X] S=%d G=%d ASID=%d Mask=0x%03X EntryLo0 PFN=%x EntryLo0 Cache=%x EntryLo1 PFN=%x EntryLo1 Cache=%x VPN2=%x",
 		i, t.VPN2(), t.PFN0(), t.PFN1(), t.isSPR() >> 31, t.isGlobal(), t.EntryHi.ASID,
 		t.Mask(), t.EntryLo0.PFN, t.EntryLo0.C, t.EntryLo1.PFN, t.EntryLo1.C, t.VPN2());
@@ -244,9 +265,16 @@ void MapTLB(const tlbs& t, int i)
 		if (t.VPN2() != 0x70000000)
 			Console.Warning("COP0: Mapping Scratchpad to non-default address 0x%08X", t.VPN2());
 
-		vtlb_VMapBuffer(t.VPN2(), eeMem->Scratch, Ps2MemSize::Scratch);
-		for (u32 offset = 0; offset < Ps2MemSize::Scratch; offset += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
-			EEMemoryTiming::ClearPage(t.VPN2() + offset);
+		if (t.EntryLo0.V)
+		{
+			vtlb_VMapBuffer(t.VPN2(), eeMem->Scratch, Ps2MemSize::Scratch, t.EntryLo0.D);
+			for (u32 offset = 0; offset < Ps2MemSize::Scratch; offset += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
+			{
+				if (Cpu->MapTLBPage)
+					Cpu->MapTLBPage(t.VPN2() + offset, 0x70000000 + offset);
+				EEMemoryTiming::ClearPage(t.VPN2() + offset);
+			}
+		}
 	}
 	else
 	{
@@ -260,9 +288,12 @@ void MapTLB(const tlbs& t, int i)
 			{
 				if ((addr & mask) == ((t.VPN2() >> 12) & mask))
 				{
-					memSetPageAddr(addr << 12, t.PFN0() + ((addr - saddr) << 12));
-					EEMemoryTiming::SetPage(addr << 12, t.PFN0() + ((addr - saddr) << 12), t.EntryLo0.C);
-					Cpu->Clear(addr << 12, 0x400);
+					const u32 vaddr = addr << 12;
+					const u32 paddr = t.PFN0() + ((addr - saddr) << 12);
+					memSetPageAddr(vaddr, paddr, t.EntryLo0.D);
+					EEMemoryTiming::SetPage(vaddr, paddr, t.EntryLo0.C);
+					if (Cpu->MapTLBPage)
+						Cpu->MapTLBPage(vaddr, paddr);
 				}
 			}
 		}
@@ -277,13 +308,57 @@ void MapTLB(const tlbs& t, int i)
 			{
 				if ((addr & mask) == ((t.VPN2() >> 12) & mask))
 				{
-					memSetPageAddr(addr << 12, t.PFN1() + ((addr - saddr) << 12));
-					EEMemoryTiming::SetPage(addr << 12, t.PFN1() + ((addr - saddr) << 12), t.EntryLo1.C);
-					Cpu->Clear(addr << 12, 0x400);
+					const u32 vaddr = addr << 12;
+					const u32 paddr = t.PFN1() + ((addr - saddr) << 12);
+					memSetPageAddr(vaddr, paddr, t.EntryLo1.D);
+					EEMemoryTiming::SetPage(vaddr, paddr, t.EntryLo1.C);
+					if (Cpu->MapTLBPage)
+						Cpu->MapTLBPage(vaddr, paddr);
 				}
 			}
 		}
 	}
+}
+
+void cpuTlbFault(u32 addr, bool write, bool pc_is_current, bool branch_delay)
+{
+	const u32 current_asid = cpuRegs.CP0.n.EntryHi & 0xff;
+	const u32 vpn = addr >> 12;
+	bool matched = false;
+	bool valid = false;
+	bool dirty = false;
+
+	for (const tlbs& entry : tlb)
+	{
+		if (!entry.isGlobal() && entry.EntryHi.ASID != current_asid)
+			continue;
+
+		const u32 entry_vpn = entry.VPN2() >> 12;
+		const u32 pair_mask = ((~entry.Mask()) << 1) & 0xfffff;
+		if ((vpn & pair_mask) != (entry_vpn & pair_mask))
+			continue;
+
+		const u32 page_in_pair = vpn - (entry_vpn & pair_mask);
+		const EntryLo_t& lo = (page_in_pair < entry.Mask() + 1) ? entry.EntryLo0 : entry.EntryLo1;
+		matched = true;
+		valid = lo.V;
+		dirty = lo.D;
+		break;
+	}
+
+	u32 code = write ? EXC_CODE_TLBS : EXC_CODE_TLBL;
+	const bool refill = !matched;
+	if (matched && valid && write && !dirty)
+		code = EXC_CODE_Mod;
+
+	cpuRegs.CP0.n.BadVAddr = addr;
+	cpuRegs.CP0.n.Context &= 0xFF80000F;
+	cpuRegs.CP0.n.Context |= (addr >> 9) & 0x007FFFF0;
+	cpuRegs.CP0.n.EntryHi = (addr & 0xFFFFE000) | current_asid;
+
+	if (!pc_is_current)
+		cpuRegs.pc -= 4;
+	cpuException(code, branch_delay, refill);
 }
 
 __inline u32 ConvertPageMask(const u32 PageMask)
@@ -295,17 +370,26 @@ __inline u32 ConvertPageMask(const u32 PageMask)
 	return (1 << (12 + mask)) - 1;
 }
 
-void UnmapTLB(const tlbs& t, int i)
+void UnmapTLB(const tlbs& t, int i, bool remove_cached_entry)
 {
 	u32 mask, addr;
 	u32 saddr, eaddr;
 
+	if (!t.isGlobal() && t.EntryHi.ASID != (cpuRegs.CP0.n.EntryHi & 0xff))
+		goto remove_cached_tlb;
+
 	if (t.isSPR())
 	{
+		for (u32 offset = 0; offset < Ps2MemSize::Scratch; offset += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
+		{
+			const u32 vaddr = t.VPN2() + offset;
+			if (Cpu->UnmapTLBPage)
+				Cpu->UnmapTLBPage(vaddr);
+		}
 		vtlb_VMapUnmap(t.VPN2(), Ps2MemSize::Scratch);
 		for (u32 offset = 0; offset < Ps2MemSize::Scratch; offset += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
 			EEMemoryTiming::ClearPage(t.VPN2() + offset);
-		return;
+		goto remove_cached_tlb;
 	}
 
 	if (t.EntryLo0.V)
@@ -318,9 +402,11 @@ void UnmapTLB(const tlbs& t, int i)
 		{
 			if ((addr & mask) == ((t.VPN2() >> 12) & mask))
 			{
-				memClearPageAddr(addr << 12);
-				EEMemoryTiming::ClearPage(addr << 12);
-				Cpu->Clear(addr << 12, 0x400);
+				const u32 vaddr = addr << 12;
+				if (Cpu->UnmapTLBPage)
+					Cpu->UnmapTLBPage(vaddr);
+				memClearPageAddr(vaddr);
+				EEMemoryTiming::ClearPage(vaddr);
 			}
 		}
 	}
@@ -335,12 +421,18 @@ void UnmapTLB(const tlbs& t, int i)
 		{
 			if ((addr & mask) == ((t.VPN2() >> 12) & mask))
 			{
-				memClearPageAddr(addr << 12);
-				EEMemoryTiming::ClearPage(addr << 12);
-				Cpu->Clear(addr << 12, 0x400);
+				const u32 vaddr = addr << 12;
+				if (Cpu->UnmapTLBPage)
+					Cpu->UnmapTLBPage(vaddr);
+				memClearPageAddr(vaddr);
+				EEMemoryTiming::ClearPage(vaddr);
 			}
 		}
 	}
+
+	remove_cached_tlb:
+	if (!remove_cached_entry)
+		return;
 
 	for (size_t i = 0; i < cachedTlbs.count; i++)
 	{
@@ -396,6 +488,8 @@ void WriteTLB(int i)
 	}
 
 	MapTLB(tlb[i], i);
+	if (Cpu->Reset)
+		Cpu->Reset();
 }
 
 namespace R5900 {
@@ -418,7 +512,7 @@ namespace COP0 {
 		}
 
 		cpuRegs.CP0.n.PageMask = tlb[i].PageMask.Mask << 13;
-		cpuRegs.CP0.n.EntryHi = tlb[i].EntryHi.UL & ~((tlb[i].PageMask.Mask << 13) | 0x1f00);
+		WriteCP0EntryHi(tlb[i].EntryHi.UL & ~((tlb[i].PageMask.Mask << 13) | 0x1f00));
 		cpuRegs.CP0.n.EntryLo0 = tlb[i].EntryLo0.UL & ~(0xFC000000) & ~1;
 		cpuRegs.CP0.n.EntryLo1 = tlb[i].EntryLo1.UL & ~(0x7C000000) & ~1;
 		// "If both the Global bit of EntryLo0 and EntryLo1 are set to 1, the processor ignores the ASID during TLB lookup."
@@ -555,6 +649,10 @@ cpuRegs.PERF.n.pccr, cpuRegs.PERF.n.pcr0, cpuRegs.PERF.n.pcr1, _Imm_ & 0x3F);*/
 			case 9:
 				cpuRegs.lastCOP0Cycle = cpuRegs.cycle;
 				cpuRegs.CP0.r[9] = cpuRegs.GPR.r[_Rt_].UL[0];
+				break;
+
+			case 10:
+				WriteCP0EntryHi(cpuRegs.GPR.r[_Rt_].UL[0]);
 				break;
 
 			case 12:

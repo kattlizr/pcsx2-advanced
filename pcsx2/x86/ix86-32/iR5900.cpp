@@ -46,13 +46,15 @@ static bool eeRecNeedsReset = false;
 static bool eeCpuExecuting = false;
 static bool eeRecExitRequested = false;
 
-#define PC_GETBLOCK(x) PC_GETBLOCK_(x, recLUT)
+#define PC_GETBLOCK(x) PC_GETBLOCK_4K_(x, recLUT)
+#define PC_GETBLOCK_PHYS(x) PC_GETBLOCK_4K_(x, recPhysLUT)
 
 u32 maxrecmem = 0;
-alignas(16) static uptr recLUT[_64kb];
-alignas(16) static u32 hwLUT[_64kb];
+alignas(16) static uptr recLUT[0x100000];
+alignas(16) static u32 hwLUT[0x100000];
+alignas(16) static uptr recPhysLUT[0x100000];
 
-static __fi u32 HWADDR(u32 mem) { return hwLUT[mem >> 16] + mem; }
+static __fi u32 HWADDR(u32 mem) { return hwLUT[mem >> 12] + mem; }
 
 u32 s_nBlockCycles = 0; // cycles of current block recompiling
 bool s_nBlockInterlocked = false; // Block is VU0 interlocked
@@ -80,6 +82,7 @@ static BASEBLOCK* recRAM = nullptr; // and the ptr to the blocks here
 static BASEBLOCK* recROM = nullptr; // and here
 static BASEBLOCK* recROM1 = nullptr; // also here
 static BASEBLOCK* recROM2 = nullptr; // also here
+static BASEBLOCK* recScratch = nullptr;
 
 static BaseBlocks recBlocks;
 static u8* recPtr = nullptr;
@@ -400,6 +403,11 @@ static void dyna_block_discard(u32 start, u32 sz);
 static void dyna_page_reset(u32 start, u32 sz);
 static void recError(u32 error);
 
+static bool recReadInstruction(u32 address, u32* opcode)
+{
+	return vtlb_memSafeReadBytes(address, opcode, sizeof(*opcode));
+}
+
 static const void* DispatcherEvent = nullptr;
 static const void* DispatcherReg = nullptr;
 static const void* JITCompile = nullptr;
@@ -407,6 +415,31 @@ static const void* EnterRecompiledCode = nullptr;
 static const void* DispatchBlockDiscard = nullptr;
 static const void* DispatchPageReset = nullptr;
 static const void* UnmappedRecLUTPage = nullptr;
+
+static void recUnlinkTLBTarget(u32 vaddr)
+{
+	if (DispatcherReg)
+		recBlocks.UnlinkRange(HWADDR(vaddr), 0x1000, reinterpret_cast<uptr>(DispatcherReg));
+}
+
+static void recMapTLBPage(u32 vaddr, u32 paddr)
+{
+	recUnlinkTLBTarget(vaddr);
+
+	const u32 virtual_page = vaddr >> 12;
+	const u32 physical_page = paddr >> 12;
+	const sptr block_offset = (static_cast<sptr>(physical_page) - static_cast<sptr>(virtual_page)) *
+		(0x1000 * (sizeof(BASEBLOCK) / 4));
+
+	recLUT[virtual_page] = static_cast<uptr>(static_cast<sptr>(recPhysLUT[physical_page]) + block_offset);
+	hwLUT[virtual_page] = paddr - vaddr;
+}
+
+static void recUnmapTLBPage(u32 vaddr)
+{
+	recUnlinkTLBTarget(vaddr);
+	recLUT_SetPage4K(recLUT, hwLUT, recLutUnmapped.data(), vaddr >> 12, 0, 0, 0);
+}
 
 static void recEventTest()
 {
@@ -431,11 +464,11 @@ static const void* _DynGen_JITCompile()
 
 	// C equivalent:
 	// u32 addr = cpuRegs.pc;
-	// void(**base)() = (void(**)())recLUT[addr >> 16];
+	// void(**base)() = (void(**)())recLUT[addr >> 12];
 	// base[addr >> 2]();
 	xMOV(eax, ptr[&cpuRegs.pc]);
 	xMOV(edx, eax);
-	xSHR(eax, 16);
+	xSHR(eax, 12);
 	xMOV(rcx, ptrNative[xComplexAddress(rcx, recLUT, rax * wordsize)]);
 	xJMP(ptrNative[rdx * (wordsize / 4) + rcx]);
 
@@ -449,11 +482,11 @@ static const void* _DynGen_DispatcherReg()
 
 	// C equivalent:
 	// u32 addr = cpuRegs.pc;
-	// void(**base)() = (void(**)())recLUT[addr >> 16];
+	// void(**base)() = (void(**)())recLUT[addr >> 12];
 	// base[addr >> 2]();
 	xMOV(eax, ptr[&cpuRegs.pc]);
 	xMOV(edx, eax);
-	xSHR(eax, 16);
+	xSHR(eax, 12);
 	xMOV(rcx, ptrNative[xComplexAddress(rcx, recLUT, rax * wordsize)]);
 	xJMP(ptrNative[rdx * (wordsize / 4) + rcx]);
 
@@ -554,6 +587,12 @@ static void recError(u32 error)
 	switch (error)
 	{
 		case 0:
+			if (cpuRegs.pc < 0x80000000 || cpuRegs.pc >= 0xc0000000)
+			{
+				cpuTlbFault(cpuRegs.pc, false, true, cpuRegs.branch);
+				recExitExecution();
+				return;
+			}
 			Host::ReportErrorAsync("R5900 Exception", fmt::format("Jump to unmapped recLUT page (PC: 0x{:08x})", cpuRegs.pc));
 			break;
 		case 1:
@@ -574,7 +613,7 @@ static __ri void ClearRecLUT(BASEBLOCK* base, int memsize)
 static void recReserveRAM()
 {
 	// One entry per possible call target
-	recLutEntries = (Ps2MemSize::ExposedRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2) / 4;
+	recLutEntries = (Ps2MemSize::ExposedRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2 + Ps2MemSize::Scratch) / 4;
 
 	if (recRAMCopy.size() != Ps2MemSize::ExposedRam)
 		recRAMCopy.resize(Ps2MemSize::ExposedRam);
@@ -594,44 +633,56 @@ static void recReserveRAM()
 	basepos += (Ps2MemSize::Rom1 / 4);
 	recROM2 = basepos;
 	basepos += (Ps2MemSize::Rom2 / 4);
+	recScratch = basepos;
 
 	BASEBLOCK* unmapped = recLutUnmapped.data();
-	for (int i = 0; i < 0x10000; i++)
+	for (uint i = 0; i < 0x100000; i++)
 	{
-		recLUT_SetPage(recLUT, hwLUT, unmapped, i, 0, 0);
+		recLUT_SetPage4K(recLUT, hwLUT, unmapped, i, 0, 0, 0);
+		recLUT_SetPage4K(recPhysLUT, nullptr, unmapped, i, 0, 0, 0);
 	}
 
-	for (int i = 0x0000; i < (int)(Ps2MemSize::ExposedRam / 0x10000); i++)
+	for (uint i = 0; i < Ps2MemSize::ExposedRam / 0x1000; i++)
 	{
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0x0000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0x2000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0x3000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0x8000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0xa000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0xb000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0xc000, i, i);
-		recLUT_SetPage(recLUT, hwLUT, recRAM, 0xd000, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0x00000, i, i, i);
+		recPhysLUT[i] = recLUT[i];
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0x20000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0x30000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0x80000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0xa0000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0xb0000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0xc0000, i, i, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recRAM, 0xd0000, i, i, i);
 	}
 
-	for (int i = 0x1fc0; i < 0x2000; i++)
+	for (uint i = 0x1fc00; i < 0x20000; i++)
 	{
-		recLUT_SetPage(recLUT, hwLUT, recROM, 0x0000, i, i - 0x1fc0);
-		recLUT_SetPage(recLUT, hwLUT, recROM, 0x8000, i, i - 0x1fc0);
-		recLUT_SetPage(recLUT, hwLUT, recROM, 0xa000, i, i - 0x1fc0);
+		recLUT_SetPage4K(recPhysLUT, nullptr, recROM, 0x00000, i, i - 0x1fc00, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM, 0x00000, i, i - 0x1fc00, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM, 0x80000, i, i - 0x1fc00, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM, 0xa0000, i, i - 0x1fc00, i);
 	}
 
-	for (int i = 0x1e00; i < 0x1e40; i++)
+	for (uint i = 0x1e000; i < 0x1e400; i++)
 	{
-		recLUT_SetPage(recLUT, hwLUT, recROM1, 0x0000, i, i - 0x1e00);
-		recLUT_SetPage(recLUT, hwLUT, recROM1, 0x8000, i, i - 0x1e00);
-		recLUT_SetPage(recLUT, hwLUT, recROM1, 0xa000, i, i - 0x1e00);
+		recLUT_SetPage4K(recPhysLUT, nullptr, recROM1, 0x00000, i, i - 0x1e000, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM1, 0x00000, i, i - 0x1e000, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM1, 0x80000, i, i - 0x1e000, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM1, 0xa0000, i, i - 0x1e000, i);
 	}
 
-	for (int i = 0x1e40; i < 0x1e80; i++)
+	for (uint i = 0x1e400; i < 0x1e800; i++)
 	{
-		recLUT_SetPage(recLUT, hwLUT, recROM2, 0x0000, i, i - 0x1e40);
-		recLUT_SetPage(recLUT, hwLUT, recROM2, 0x8000, i, i - 0x1e40);
-		recLUT_SetPage(recLUT, hwLUT, recROM2, 0xa000, i, i - 0x1e40);
+		recLUT_SetPage4K(recPhysLUT, nullptr, recROM2, 0x00000, i, i - 0x1e400, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM2, 0x00000, i, i - 0x1e400, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM2, 0x80000, i, i - 0x1e400, i);
+		recLUT_SetPage4K(recLUT, hwLUT, recROM2, 0xa0000, i, i - 0x1e400, i);
+	}
+
+	for (uint i = 0; i < Ps2MemSize::Scratch / 0x1000; i++)
+	{
+		recLUT_SetPage4K(recLUT, hwLUT, recScratch, 0x70000, i, i, 0x70000 + i);
+		recPhysLUT[0x70000 + i] = recLUT[0x70000 + i];
 	}
 }
 
@@ -672,7 +723,7 @@ static void recResetRaw()
 	recPtr = xGetPtr();
 
 	ClearRecLUT(recLutReserve_RAM.data(),
-		Ps2MemSize::ExposedRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2);
+		Ps2MemSize::ExposedRam + Ps2MemSize::Rom + Ps2MemSize::Rom1 + Ps2MemSize::Rom2 + Ps2MemSize::Scratch);
 
 	for (int i = 0; i < _64kb / 4; i++)
 		recLutUnmapped.data()[i].SetFnptr((uptr)UnmappedRecLUTPage);
@@ -700,7 +751,7 @@ void recShutdown()
 
 	recBlocks.Reset();
 
-	recRAM = recROM = recROM1 = recROM2 = nullptr;
+	recRAM = recROM = recROM1 = recROM2 = recScratch = nullptr;
 
 	safe_free(s_pInstCache);
 	s_nInstCacheSize = 0;
@@ -817,14 +868,14 @@ void R5900::Dynarec::OpcodeImpl::recBREAK()
 	g_branch = 2; // Indirect branch with event check.
 }
 
-// Size is in dwords (4 bytes)
-void recClear(u32 addr, u32 size)
+// Clear compiled code in a contiguous physical range, with size in bytes.
+static void recClearPhysical(u32 addr, u32 size)
 {
-	if ((addr) >= maxrecmem || !(recLUT[(addr) >> 16] + (addr & ~0xFFFFUL)))
+	if (size == 0 || PC_GETBLOCK_PHYS(addr)->GetFnptr() == reinterpret_cast<uptr>(UnmappedRecLUTPage))
 		return;
-	addr = HWADDR(addr);
 
-	int blockidx = recBlocks.LastIndex(addr + size * 4 - 4);
+	const u64 end = static_cast<u64>(addr) + size;
+	int blockidx = recBlocks.LastIndex(static_cast<u32>(end - 1));
 
 	if (blockidx == -1)
 		return;
@@ -841,7 +892,7 @@ void recClear(u32 addr, u32 size)
 	{
 		u32 blockstart = pexblock->startpc;
 		u32 blockend = pexblock->startpc + pexblock->size * 4;
-		BASEBLOCK* pblock = PC_GETBLOCK(blockstart);
+		BASEBLOCK* pblock = PC_GETBLOCK_PHYS(blockstart);
 
 		if (pblock == s_pCurBlock)
 		{
@@ -875,10 +926,10 @@ void recClear(u32 addr, u32 size)
 
 	for (int i = 0; (pexblock = recBlocks[i]); i++)
 	{
-		if (s_pCurBlock == PC_GETBLOCK(pexblock->startpc))
+		if (s_pCurBlock == PC_GETBLOCK_PHYS(pexblock->startpc))
 			continue;
 		u32 blockend = pexblock->startpc + pexblock->size * 4;
-		if ((pexblock->startpc >= addr && pexblock->startpc < addr + size * 4) || (pexblock->startpc < addr && blockend > addr)) [[unlikely]]
+		if ((pexblock->startpc >= addr && static_cast<u64>(pexblock->startpc) < end) || (pexblock->startpc < addr && blockend > addr)) [[unlikely]]
 		{
 			Console.Error("[EE] Impossible block clearing failure");
 			pxFail("[EE] Impossible block clearing failure");
@@ -886,7 +937,28 @@ void recClear(u32 addr, u32 size)
 	}
 
 	if (upperextent > lowerextent)
-		ClearRecLUT(PC_GETBLOCK(lowerextent), upperextent - lowerextent);
+		ClearRecLUT(PC_GETBLOCK_PHYS(lowerextent), upperextent - lowerextent);
+}
+
+// Size is in dwords (4 bytes). Translate each virtual page separately because
+// adjacent virtual pages are not guaranteed to map to adjacent physical pages.
+void recClear(u32 addr, u32 size)
+{
+	u64 bytesRemaining = static_cast<u64>(size) * 4;
+	while (bytesRemaining > 0)
+	{
+		const u32 pageOffset = addr & 0xfff;
+		const u32 chunkSize = static_cast<u32>(std::min<u64>(bytesRemaining, 0x1000 - pageOffset));
+		const u32 physicalAddr = HWADDR(addr);
+
+		// Unmapped virtual pages resolve through the shared unmapped LUT page and
+		// must not be interpreted as physical address zero by HWADDR().
+		if (PC_GETBLOCK(addr)->GetFnptr() != reinterpret_cast<uptr>(UnmappedRecLUTPage))
+			recClearPhysical(physicalAddr, chunkSize);
+
+		addr += chunkSize;
+		bytesRemaining -= chunkSize;
+	}
 }
 
 
@@ -957,7 +1029,9 @@ bool TrySwapDelaySlot(u32 rs, u32 rt, u32 rd, bool allow_loadstore)
 	if (g_recompilingDelaySlot)
 		return false;
 
-	const u32 opcode_encoded = *(u32*)PSM(pc);
+	u32 opcode_encoded;
+	if (!recReadInstruction(pc, &opcode_encoded))
+		return false;
 	if (opcode_encoded == 0)
 	{
 		recompileNextInstruction(true, true);
@@ -1707,7 +1781,9 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 	{
 #ifdef DUMP_BLOCKS
 		std::string disasm;
-		disR5900Fasm(disasm, *(u32*)PSM(pc), pc, false);
+		u32 delay_slot_opcode = 0;
+		recReadInstruction(pc, &delay_slot_opcode);
+		disR5900Fasm(disasm, delay_slot_opcode, pc, false);
 		fprintf(stderr, "Compiling delay slot %08X %s\n", pc, disasm.c_str());
 #endif
 
@@ -1715,10 +1791,12 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 		_clearNeededXMMregs();
 	}
 
-	s_pCode = (int*)PSM(pc);
-	pxAssert(s_pCode);
+					s_pCode = static_cast<int*>(vtlb_GetDirectPtr(pc));
+					pxAssertRel(s_pCode, "Instruction fetch lost its VTLB mapping during recompilation");
+					if (!s_pCode)
+						return;
 
-#if 0
+				#if 0
 	// acts as a tag for delimiting recompiled instructions when viewing x86 disasm.
 	if (IsDevBuild)
 		xNOP();
@@ -1908,7 +1986,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			int cycles = COP2DivUnitTimings(cpuRegs.code);
 			for (u32 p = pc; cycles > 0 && p < s_nEndBlock; p += 4, cycles--)
 			{
-				cpuRegs.code = memRead32(p);
+				if (!recReadInstruction(p, &cpuRegs.code))
+					break;
 
 				if ((_Opcode_ == 022) && (cpuRegs.code & 0x7FC) == 0x3BC) // WaitQ or another DIV op hit (stalled), we're safe
 					break;
@@ -1919,10 +1998,12 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 					for (u32 i = s_pCurBlockEx->startpc; i < s_nEndBlock; i += 4)
 					{
 						std::string disasm = "";
-						disR5900Fasm(disasm, memRead32(i), i, false);
+						u32 instruction = 0;
+						recReadInstruction(i, &instruction);
+						disR5900Fasm(disasm, instruction, i, false);
 						Console.Warning("%x %s%08X %s", i, i == pc - 4 ? "*" : i == p ? "=" :
-																						" ",
-							memRead32(i), disasm.c_str());
+															" ",
+							instruction, disasm.c_str());
 					}
 					break;
 				}
@@ -1935,7 +2016,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			for (u32 p = pc; s != 0 && p < s_nEndBlock && all_count < 10 && cop2m_count < 5 && cop2o_count < 4; p += 4)
 			{
 				// I am so sorry.
-				cpuRegs.code = memRead32(p);
+				if (!recReadInstruction(p, &cpuRegs.code))
+					break;
 				if (_Opcode_ == 022 && _Rs_ == 2) // CFC2
 					// rd is fs
 					if ((_Rd_ == 16 && s & 1) || (_Rd_ == 17 && s & 2) || (_Rd_ == 18 && s & 4))
@@ -1945,10 +2027,12 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 						for (u32 i = s_pCurBlockEx->startpc; i < s_nEndBlock; i += 4)
 						{
 							disasm = "";
-							disR5900Fasm(disasm, memRead32(i), i, false);
+							u32 instruction = 0;
+							recReadInstruction(i, &instruction);
+							disR5900Fasm(disasm, instruction, i, false);
 							Console.Warning("%x %s%08X %s", i, i == pc - 4 ? "*" : i == p ? "=" :
-																							" ",
-								memRead32(i), disasm.c_str());
+																" ",
+								instruction, disasm.c_str());
 						}
 						break;
 					}
@@ -2205,8 +2289,14 @@ static void recRecompile(const u32 startpc)
 {
 	u32 i = 0;
 	u32 willbranch3 = 0;
+	u32 start_opcode;
 
-	pxAssert(startpc);
+	// A compile-time fetch must not raise a guest exception from inside recRecompile.
+	if (!recReadInstruction(startpc, &start_opcode))
+	{
+		PC_GETBLOCK(startpc)->SetFnptr(reinterpret_cast<uptr>(UnmappedRecLUTPage));
+		return;
+	}
 
 	// if recPtr reached the mem limit reset whole mem
 	if (recPtr >= recPtrEnd)
@@ -2221,6 +2311,7 @@ static void recRecompile(const u32 startpc)
 		recResetRaw();
 	}
 
+	u8* const compile_start = recPtr;
 	xSetTextPtr(R5900_TEXTPTR);
 	xSetPtr(recPtr);
 	recPtr = xGetAlignedCallTarget();
@@ -2235,6 +2326,18 @@ static void recRecompile(const u32 startpc)
 	s_pCurBlockEx = recBlocks.New(HWADDR(startpc), (uptr)recPtr);
 
 	pxAssert(s_pCurBlockEx);
+
+	auto abort_incomplete_block = [&](u32 fault_pc) {
+		const int block_index = recBlocks.LastIndex(HWADDR(startpc));
+		if (block_index >= 0 && recBlocks[block_index]->startpc == HWADDR(startpc))
+			recBlocks.Remove(block_index, block_index);
+
+		PC_GETBLOCK(fault_pc)->SetFnptr(reinterpret_cast<uptr>(UnmappedRecLUTPage));
+		cpuRegs.pc = fault_pc;
+		recPtr = compile_start;
+		s_pCurBlock = nullptr;
+		s_pCurBlockEx = nullptr;
+	};
 
 	if (HWADDR(startpc) == EELOAD_START)
 	{
@@ -2364,8 +2467,11 @@ static void recRecompile(const u32 startpc)
 			}
 		}
 
-		//HUH ? PSM ? whut ? THIS IS VIRTUAL ACCESS GOD DAMMIT
-		cpuRegs.code = *(int*)PSM(i);
+		if (!recReadInstruction(i, &cpuRegs.code))
+		{
+			abort_incomplete_block(i);
+			return;
+		}
 
 		if (is_timeout_loop)
 		{
@@ -2380,7 +2486,9 @@ static void recRecompile(const u32 startpc)
 			else if ((cpuRegs.code >> 26) == 5)
 			{
 				// bne
-				if (timeout_reg != static_cast<s32>(_Rs_) || _Rt_ != 0 || memRead32(i + 4) != 0)
+				u32 delay_slot_opcode;
+				if (timeout_reg != static_cast<s32>(_Rs_) || _Rt_ != 0 ||
+					!recReadInstruction(i + 4, &delay_slot_opcode) || delay_slot_opcode != 0)
 					is_timeout_loop = false;
 			}
 			else if (cpuRegs.code != 0)
@@ -2476,6 +2584,17 @@ static void recRecompile(const u32 startpc)
 
 StartRecomp:
 
+	// Validate every instruction before code generation, including branch delay slots.
+	for (u32 address = startpc; address < s_nEndBlock; address += 4)
+	{
+		u32 ignored_opcode;
+		if (!recReadInstruction(address, &ignored_opcode))
+		{
+			abort_incomplete_block(address);
+			return;
+		}
+	}
+
 	// The idea here is that as long as a loop doesn't write to a register it's already read
 	// (excepting registers initialised with constants or memory loads) or use any instructions
 	// which alter the machine state apart from registers, it will do the same thing on every
@@ -2491,7 +2610,11 @@ StartRecomp:
 		{
 			if (i == s_nEndBlock - 8)
 				continue;
-			cpuRegs.code = *(u32*)PSM(i);
+			if (!recReadInstruction(i, &cpuRegs.code))
+			{
+				s_nBlockFF = false;
+				break;
+			}
 			// nop
 			if (cpuRegs.code == 0)
 				continue;
@@ -2580,7 +2703,11 @@ StartRecomp:
 
 		for (i = s_nEndBlock; i > startpc; i -= 4)
 		{
-			cpuRegs.code = *(int*)PSM(i - 4);
+			if (!recReadInstruction(i - 4, &cpuRegs.code))
+			{
+				abort_incomplete_block(i - 4);
+				return;
+			}
 			pcur[-1] = pcur[0];
 			recBackpropBSC(cpuRegs.code, pcur - 1, pcur);
 			pcur--;
@@ -2640,7 +2767,9 @@ StartRecomp:
 			if (dump_block)
 			{
 				std::string disasm;
-				disR5900Fasm(disasm, *(u32*)PSM(pc), pc, false);
+				u32 instruction = 0;
+				recReadInstruction(pc, &instruction);
+				disR5900Fasm(disasm, instruction, pc, false);
 				fprintf(stderr, "Compiling %08X %s\n", pc, disasm.c_str());
 
 				const u8* inst_start = x86Ptr;
@@ -2787,4 +2916,7 @@ R5900cpu recCpu = {
 
 	recSafeExitExecution,
 	recCancelInstruction,
-	recClear};
+	recClear,
+	recMapTLBPage,
+	recUnmapTLBPage,
+	recExitExecution};

@@ -66,3 +66,13 @@ void BaseBlocks::Link(u32 pc, s32* jumpptr)
 		*jumpptr = (s32)(recompiler - (sptr)(jumpptr + 1));
 	links.insert(std::pair<u32, uptr>(pc, (uptr)jumpptr));
 }
+
+void BaseBlocks::UnlinkRange(u32 startpc, u32 size, uptr dispatcher)
+{
+	const u64 endpc = static_cast<u64>(startpc) + size;
+	for (linkiter_t it = links.lower_bound(startpc); it != links.end() && it->first < endpc;)
+	{
+		*(u32*)it->second = static_cast<u32>(dispatcher - (it->second + 4));
+		it = links.erase(it);
+	}
+}

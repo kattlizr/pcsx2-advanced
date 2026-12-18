@@ -162,7 +162,7 @@ namespace SysMemory
 extern void memSetKernelMode();
 //extern void memSetSupervisorMode();
 extern void memSetUserMode();
-extern void memSetPageAddr(u32 vaddr, u32 paddr);
+extern void memSetPageAddr(u32 vaddr, u32 paddr, bool writable);
 extern void memClearPageAddr(u32 vaddr);
 extern void memBindConditionalHandlers();
 extern bool memGetExtraMemMode();

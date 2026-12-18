@@ -49,6 +49,7 @@ namespace vtlb_private
 	alignas(64) MapData vtlbdata;
 } // namespace vtlb_private
 
+static std::vector<VTLBVirtual> s_write_vmap;
 static vtlbHandler vtlbHandlerCount = 0;
 
 static vtlbHandler DefaultPhyHandler;
@@ -81,6 +82,7 @@ static constexpr u32 NO_FASTMEM_MAPPING = 0xFFFFFFFFu;
 
 static std::unique_ptr<SharedMemoryMappingArea> s_fastmem_area;
 static std::vector<u32> s_fastmem_virtual_mapping; // maps vaddr -> mainmem offset
+static std::vector<u8> s_fastmem_virtual_writable;
 static std::unordered_multimap<u32, u32> s_fastmem_physical_mapping; // maps mainmem offset -> vaddr
 static std::unordered_map<uptr, LoadstoreBackpatchInfo> s_fastmem_backpatch_info;
 static std::unordered_set<u32> s_fastmem_faulting_pcs;
@@ -248,7 +250,7 @@ void vtlb_memWrite(u32 addr, DataType data)
 {
 	static const uint DataSize = sizeof(DataType) * 8;
 
-	auto vmv = vtlbdata.vmap[addr >> VTLB_PAGE_BITS];
+	auto vmv = vtlbdata.wmap[addr >> VTLB_PAGE_BITS];
 
 	if (!vmv.isHandler(addr))
 	{
@@ -287,7 +289,7 @@ void vtlb_memWrite(u32 addr, DataType data)
 
 void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 {
-	auto vmv = vtlbdata.vmap[mem >> VTLB_PAGE_BITS];
+	auto vmv = vtlbdata.wmap[mem >> VTLB_PAGE_BITS];
 
 	if (!vmv.isHandler(mem))
 	{
@@ -411,20 +413,57 @@ bool vtlb_memSafeReadBytes(u32 mem, void* dst, u32 size)
 
 bool vtlb_memSafeWriteBytes(u32 mem, const void* src, u32 size)
 {
-	// can memcpy so long as pages aren't crossed
+	if (size == 0)
+		return true;
+
+	// Validate the full range before writing, so an unmapped/read-only later page cannot
+	// leave a partially completed transfer.
+	if (!vtlb_IsVirtualWriteMapped(mem, size))
+		return false;
+
+	// Clear compiled code and remove code-page write protection before any memcpy.
+	u32 current_mem = mem;
+	for (u32 remaining = size; remaining > 0;)
+	{
+		auto wmv = vtlbdata.wmap[current_mem >> VTLB_PAGE_BITS];
+		if (wmv.isHandler(current_mem))
+			return false;
+
+		const u32 chunk = std::min(VTLB_PAGE_SIZE - (current_mem & VTLB_PAGE_MASK), remaining);
+		mmap_PrepareRamWrite(reinterpret_cast<void*>(wmv.assumePtr(current_mem)));
+		current_mem += chunk;
+		remaining -= chunk;
+	}
+
 	const u8* sptr = static_cast<const u8*>(src);
 	const u8* const sptr_end = sptr + size;
 	while (sptr != sptr_end)
 	{
-		auto vmv = vtlbdata.vmap[mem >> VTLB_PAGE_BITS];
-		if (vmv.isHandler(mem))
-			return false;
-
+		auto wmv = vtlbdata.wmap[mem >> VTLB_PAGE_BITS];
 		const size_t remaining_in_page =
 			std::min(VTLB_PAGE_SIZE - (mem & VTLB_PAGE_MASK), static_cast<u32>(sptr_end - sptr));
-		std::memcpy(reinterpret_cast<void*>(vmv.assumePtr(mem)), sptr, remaining_in_page);
+		std::memcpy(reinterpret_cast<void*>(wmv.assumePtr(mem)), sptr, remaining_in_page);
 		sptr += remaining_in_page;
 		mem += remaining_in_page;
+	}
+
+	return true;
+}
+
+bool vtlb_IsVirtualWriteMapped(u32 mem, u32 size)
+{
+	const u64 end = static_cast<u64>(mem) + size;
+	if (end > (u64{1} << 32))
+		return false;
+
+	for (u64 current = mem; current < end;)
+	{
+		const u32 address = static_cast<u32>(current);
+		const size_t page = address >> VTLB_PAGE_BITS;
+		if (vtlbdata.vmap[page].isHandler(address) || vtlbdata.wmap[page].isHandler(address))
+			return false;
+
+		current += std::min<u64>(VTLB_PAGE_SIZE - (address & VTLB_PAGE_MASK), end - current);
 	}
 
 	return true;
@@ -521,7 +560,21 @@ static __ri void vtlb_Miss(u32 addr, u32 mode)
 	if (EmuConfig.Gamefixes.GoemonTlbHack)
 		GoemonTlbMissDebug();
 
-	// Hack to handle expected tlb miss by some games.
+	const bool tlb_segment = (addr < 0x80000000 || addr >= 0xc0000000);
+	if (tlb_segment)
+	{
+		const bool interpreter = Cpu == &intCpu;
+		cpuTlbFault(addr, mode != 0, !interpreter, cpuRegs.branch);
+		if (interpreter)
+			Cpu->CancelInstruction();
+		else if (Cpu->ExitExecutionImmediately)
+			Cpu->ExitExecutionImmediately();
+		else
+			Cpu->ExitExecution();
+		return;
+	}
+
+	// Preserve the legacy handling for unmapped addresses outside TLB segments.
 	if (Cpu == &intCpu)
 	{
 		if (mode)
@@ -529,7 +582,6 @@ static __ri void vtlb_Miss(u32 addr, u32 mode)
 		else
 			cpuTlbMissR(addr, cpuRegs.branch);
 
-		// Exception handled. Current instruction need to be stopped
 		Cpu->CancelInstruction();
 		return;
 	}
@@ -802,6 +854,15 @@ __fi void* vtlb_GetPhyPtr(u32 paddr)
 		return reinterpret_cast<void*>(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS].assumePtr() + (paddr & VTLB_PAGE_MASK));
 }
 
+__fi void* vtlb_GetDirectPtr(u32 vaddr)
+{
+	const VTLBVirtual& mapping = vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS];
+	if (mapping.isHandler(vaddr))
+		return nullptr;
+
+	return reinterpret_cast<void*>(mapping.assumePtr(vaddr));
+}
+
 __fi u32 vtlb_V2P(u32 vaddr)
 {
 	u32 paddr = vtlbdata.ppmap[vaddr >> VTLB_PAGE_BITS];
@@ -920,7 +981,7 @@ static bool vtlb_GetMainMemoryOffset(u32 paddr, u32* mainmem_offset, u32* mainme
 	return vtlb_GetMainMemoryOffsetFromPtr(vm.raw(), mainmem_offset, mainmem_size, prot);
 }
 
-static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageProtectionMode& mode)
+static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageProtectionMode& mode, bool guest_writable = true)
 {
 	FASTMEM_LOG("Create fastmem mapping @ vaddr %08X mainmem %08X", vaddr, mainmem_offset);
 
@@ -928,21 +989,29 @@ static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageP
 
 	if (s_fastmem_virtual_mapping[page] == mainmem_offset)
 	{
-		// current mapping is fine
+		if (s_fastmem_virtual_writable[page] == guest_writable)
+			return;
+
+		s_fastmem_virtual_writable[page] = guest_writable;
+		if (vtlb_IsHostCoalesced(page))
+			HostSys::MemProtect(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize,
+				guest_writable ? mode : PageAccess_ReadOnly());
 		return;
 	}
 
 	if (s_fastmem_virtual_mapping[page] != NO_FASTMEM_MAPPING)
 	{
 		// current mapping needs to be removed
+		const u32 old_mainmem_offset = s_fastmem_virtual_mapping[page];
 		const bool was_coalesced = vtlb_IsHostCoalesced(page);
 
 		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
+		s_fastmem_virtual_writable[page] = false;
 		if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize))
 			Console.Error("Failed to unmap vaddr %08X", vaddr);
 
 		// remove reverse mapping
-		auto range = s_fastmem_physical_mapping.equal_range(mainmem_offset);
+		auto range = s_fastmem_physical_mapping.equal_range(old_mainmem_offset);
 		for (auto it = range.first; it != range.second;)
 		{
 			auto this_it = it++;
@@ -952,16 +1021,19 @@ static void vtlb_CreateFastmemMapping(u32 vaddr, u32 mainmem_offset, const PageP
 	}
 
 	s_fastmem_virtual_mapping[page] = mainmem_offset;
+	s_fastmem_virtual_writable[page] = guest_writable;
 	if (vtlb_IsHostCoalesced(page))
 	{
 		const u32 host_page = vtlb_HostPage(page);
 		const u32 host_offset = vtlb_HostAlignOffset(mainmem_offset);
 
 		if (!s_fastmem_area->Map(SysMemory::GetDataFileHandle(), host_offset,
-				s_fastmem_area->PagePointer(host_page), __pagesize, mode))
+				s_fastmem_area->PagePointer(host_page), __pagesize,
+				guest_writable ? mode : PageAccess_ReadOnly()))
 		{
 			Console.Error("Failed to map vaddr %08X to mainmem offset %08X", vtlb_HostAlignOffset(vaddr), host_offset);
 			s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
+			s_fastmem_virtual_writable[page] = false;
 			return;
 		}
 	}
@@ -979,6 +1051,7 @@ static void vtlb_RemoveFastmemMapping(u32 vaddr)
 	const bool was_coalesced = vtlb_IsHostCoalesced(page);
 	FASTMEM_LOG("Remove fastmem mapping @ vaddr %08X mainmem %08X", vaddr, mainmem_offset);
 	s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
+	s_fastmem_virtual_writable[page] = false;
 
 	if (was_coalesced && !s_fastmem_area->Unmap(s_fastmem_area->PagePointer(vtlb_HostPage(page)), __pagesize))
 		Console.Error("Failed to unmap vaddr %08X", vtlb_HostAlignOffset(vaddr));
@@ -1023,6 +1096,7 @@ static void vtlb_RemoveFastmemMappings()
 		}
 
 		s_fastmem_virtual_mapping[page] = NO_FASTMEM_MAPPING;
+		s_fastmem_virtual_writable[page] = false;
 	}
 
 	s_fastmem_physical_mapping.clear();
@@ -1089,7 +1163,11 @@ void vtlb_UpdateFastmemProtection(u32 paddr, u32 size, PageProtectionMode prot)
 			FASTMEM_LOG("  valias %08X (size %u)", it->second, VTLB_PAGE_SIZE);
 
 			if (vtlb_IsHostAligned(it->second))
-				HostSys::MemProtect(s_fastmem_area->OffsetPointer(it->second), __pagesize, prot);
+			{
+				const u32 page = it->second / VTLB_PAGE_SIZE;
+				HostSys::MemProtect(s_fastmem_area->OffsetPointer(it->second), __pagesize,
+					s_fastmem_virtual_writable[page] ? prot : PageAccess_ReadOnly());
+			}
 		}
 	}
 }
@@ -1145,7 +1223,7 @@ bool vtlb_IsFaultingPC(u32 guest_pc)
 
 //virtual mappings
 //TODO: Add invalid paddr checks
-void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
+void vtlb_VMap(u32 vaddr, u32 paddr, u32 size, bool writable)
 {
 	verify(0 == (vaddr & VTLB_PAGE_MASK));
 	verify(0 == (paddr & VTLB_PAGE_MASK));
@@ -1162,7 +1240,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 			u32 hoffset, hsize;
 			PageProtectionMode mode;
 			if (vtlb_GetMainMemoryOffset(current_paddr, &hoffset, &hsize, &mode))
-				vtlb_CreateFastmemMapping(current_vaddr, hoffset, mode);
+				vtlb_CreateFastmemMapping(current_vaddr, hoffset, mode, writable);
 			else
 				vtlb_RemoveFastmemMapping(current_vaddr);
 		}
@@ -1177,6 +1255,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 			vmv = VTLBVirtual(vtlbdata.pmap[paddr >> VTLB_PAGE_BITS], paddr, vaddr);
 
 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
+		vtlbdata.wmap[vaddr >> VTLB_PAGE_BITS] = writable ? vmv : VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
 		if (vtlbdata.ppmap)
 		{
 			if (!(vaddr & 0x80000000)) // those address are already physical don't change them
@@ -1189,7 +1268,7 @@ void vtlb_VMap(u32 vaddr, u32 paddr, u32 size)
 	}
 }
 
-void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
+void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size, bool writable)
 {
 	verify(0 == (vaddr & VTLB_PAGE_MASK));
 	verify(0 == (size & VTLB_PAGE_MASK) && size > 0);
@@ -1202,7 +1281,7 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 			u32 fm_hostoffset = HostMemoryMap::EEmemOffset + offsetof(EEVM_MemoryAllocMess, Scratch);
 			PageProtectionMode mode = PageProtectionMode().Read().Write();
 			for (u32 i = 0; i < (Ps2MemSize::Scratch / VTLB_PAGE_SIZE); i++, fm_vaddr += VTLB_PAGE_SIZE, fm_hostoffset += VTLB_PAGE_SIZE)
-				vtlb_CreateFastmemMapping(fm_vaddr, fm_hostoffset, mode);
+				vtlb_CreateFastmemMapping(fm_vaddr, fm_hostoffset, mode, writable);
 		}
 		else
 		{
@@ -1213,7 +1292,9 @@ void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 size)
 	uptr bu8 = (uptr)buffer;
 	while (size > 0)
 	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual::fromPointer(bu8, vaddr);
+		const VTLBVirtual vmv = VTLBVirtual::fromPointer(bu8, vaddr);
+		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = vmv;
+		vtlbdata.wmap[vaddr >> VTLB_PAGE_BITS] = writable ? vmv : VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
 		vaddr += VTLB_PAGE_SIZE;
 		bu8 += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
@@ -1229,7 +1310,9 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 
 	while (size > 0)
 	{
-		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
+		const VTLBVirtual unmapped = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
+		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = unmapped;
+		vtlbdata.wmap[vaddr >> VTLB_PAGE_BITS] = unmapped;
 		vaddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
@@ -1314,7 +1397,7 @@ void vtlb_ResetFastmem()
 		u32 mainmem_offset, mainmem_size;
 		PageProtectionMode prot;
 		if (vtlb_GetMainMemoryOffsetFromPtr(vm.assumePtr(vaddr), &mainmem_offset, &mainmem_size, &prot))
-			vtlb_CreateFastmemMapping(vaddr, mainmem_offset, prot);
+			vtlb_CreateFastmemMapping(vaddr, mainmem_offset, prot, !vtlbdata.wmap[i].isHandler(vaddr));
 	}
 }
 
@@ -1330,6 +1413,8 @@ bool vtlb_Core_Alloc()
 	pxAssert(!vtlbdata.vmap && !vtlbdata.fastmem_base && !s_fastmem_area);
 
 	vtlbdata.vmap = reinterpret_cast<VTLBVirtual*>(SysMemory::GetVTLBVirtualMap());
+	s_write_vmap.resize(VTLB_VMAP_ITEMS);
+	vtlbdata.wmap = s_write_vmap.data();
 
 	pxAssert(!s_fastmem_area);
 	s_fastmem_area = SharedMemoryMappingArea::Create(FASTMEM_AREA_SIZE);
@@ -1340,6 +1425,7 @@ bool vtlb_Core_Alloc()
 	}
 
 	s_fastmem_virtual_mapping.resize(FASTMEM_PAGE_COUNT, NO_FASTMEM_MAPPING);
+	s_fastmem_virtual_writable.resize(FASTMEM_PAGE_COUNT, false);
 	vtlbdata.fastmem_base = (uptr)s_fastmem_area->BasePointer();
 	DevCon.WriteLn(Color_StrongGreen, "Fastmem area: %p - %p",
 		vtlbdata.fastmem_base, vtlbdata.fastmem_base + (FASTMEM_AREA_SIZE - 1));
@@ -1374,7 +1460,9 @@ void vtlb_Alloc_Ppmap()
 void vtlb_Core_Free()
 {
 	vtlbdata.vmap = nullptr;
+	vtlbdata.wmap = nullptr;
 	vtlbdata.ppmap = nullptr;
+	decltype(s_write_vmap)().swap(s_write_vmap);
 
 	vtlb_RemoveFastmemMappings();
 	vtlb_ClearLoadStoreInfo();
@@ -1382,6 +1470,7 @@ void vtlb_Core_Free()
 	vtlbdata.fastmem_base = 0;
 	decltype(s_fastmem_physical_mapping)().swap(s_fastmem_physical_mapping);
 	decltype(s_fastmem_virtual_mapping)().swap(s_fastmem_virtual_mapping);
+	decltype(s_fastmem_virtual_writable)().swap(s_fastmem_virtual_writable);
 	s_fastmem_area.reset();
 }
 
@@ -1493,6 +1582,21 @@ static __fi void mmap_ClearCpuBlock(uint offset)
 	vtlb_UpdateFastmemProtection(rampage << __pageshift, __pagesize, PageAccess_ReadWrite());
 	m_PageProtectInfo[rampage].Mode = ProtMode_Manual;
 	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, __pagesize);
+}
+
+void mmap_PrepareRamWrite(const void* ptr)
+{
+	if (!eeMem)
+		return;
+
+	const uptr address = reinterpret_cast<uptr>(ptr);
+	const uptr main_start = reinterpret_cast<uptr>(eeMem->Main);
+	if (address < main_start || address >= main_start + Ps2MemSize::ExposedRam)
+		return;
+
+	const u32 offset = static_cast<u32>(address - main_start);
+	if (m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
+		mmap_ClearCpuBlock(offset);
 }
 
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)

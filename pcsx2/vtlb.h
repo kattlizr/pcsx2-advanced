@@ -63,13 +63,14 @@ extern void vtlb_ReassignHandler( vtlbHandler rv,
 extern void vtlb_MapHandler(vtlbHandler handler,u32 start,u32 size);
 extern void vtlb_MapBlock(void* base,u32 start,u32 size,u32 blocksize=0);
 extern void* vtlb_GetPhyPtr(u32 paddr);
+extern void* vtlb_GetDirectPtr(u32 vaddr);
 //extern void vtlb_Mirror(u32 new_region,u32 start,u32 size); // -> not working yet :(
 extern u32  vtlb_V2P(u32 vaddr);
 extern void vtlb_DynV2P();
 
 //virtual mappings
-extern void vtlb_VMap(u32 vaddr,u32 paddr,u32 sz);
-extern void vtlb_VMapBuffer(u32 vaddr,void* buffer,u32 sz);
+extern void vtlb_VMap(u32 vaddr, u32 paddr, u32 sz, bool writable = true);
+extern void vtlb_VMapBuffer(u32 vaddr, void* buffer, u32 sz, bool writable = true);
 extern void vtlb_VMapUnmap(u32 vaddr,u32 sz);
 extern bool vtlb_ResolveFastmemMapping(uptr* addr);
 extern bool vtlb_GetGuestAddress(uptr host_addr, u32* guest_addr);
@@ -103,6 +104,7 @@ extern bool vtlb_ramWrite(u32 mem, const DataType& value);
 extern int vtlb_memSafeCmpBytes(u32 mem, const void* src, u32 size);
 extern bool vtlb_memSafeReadBytes(u32 mem, void* dst, u32 size);
 extern bool vtlb_memSafeWriteBytes(u32 mem, const void* src, u32 size);
+extern bool vtlb_IsVirtualWriteMapped(u32 mem, u32 size);
 
 using vtlb_ReadRegAllocCallback = int(*)();
 extern int vtlb_DynGenReadNonQuad(u32 bits, bool sign, bool xmm, int addr_reg, vtlb_ReadRegAllocCallback dest_reg_alloc = nullptr);
@@ -191,15 +193,17 @@ namespace vtlb_private
 
 		VTLBPhysical pmap[VTLB_PMAP_ITEMS]; //512KB // PS2 physical to x86 physical
 
-		VTLBVirtual* vmap;                //4MB (allocated by vtlb_init) // PS2 virtual to x86 physical
+		VTLBVirtual* vmap; // PS2 virtual to host memory for reads
+		VTLBVirtual* wmap; // PS2 virtual to host memory for writes
 
-		u32* ppmap;               //4MB (allocated by vtlb_init) // PS2 virtual to PS2 physical
+		u32* ppmap; //4MB (allocated by vtlb_init) // PS2 virtual to PS2 physical
 
 		uptr fastmem_base;
 
 		MapData()
 		{
 			vmap = NULL;
+			wmap = NULL;
 			ppmap = NULL;
 			fastmem_base = 0;
 		}
@@ -230,6 +234,7 @@ enum vtlb_ProtectionMode
 
 extern vtlb_ProtectionMode mmap_GetRamPageInfo(u32 paddr);
 extern void mmap_MarkCountedRamPage(u32 paddr);
+extern void mmap_PrepareRamWrite(const void* ptr);
 extern void mmap_ResetBlockTracking();
 
 // --------------------------------------------------------------------------------------

@@ -967,12 +967,11 @@ template<int vunum> static void TAKES_R128 vuDataWrite128(u32 addr, r128 data) {
 }
 
 
-void memSetPageAddr(u32 vaddr, u32 paddr)
+void memSetPageAddr(u32 vaddr, u32 paddr, bool writable)
 {
 	//Console.WriteLn("memSetPageAddr: %8.8x -> %8.8x", vaddr, paddr);
 
-	vtlb_VMap(vaddr,paddr,0x1000);
-
+	vtlb_VMap(vaddr, paddr, 0x1000, writable);
 }
 
 void memClearPageAddr(u32 vaddr)

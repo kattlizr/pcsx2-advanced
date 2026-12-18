@@ -102,7 +102,7 @@ void cpuReset()
 	CBreakPoints::ClearSkipFirst();
 }
 
-__ri void cpuException(u32 code, u32 bd)
+__ri void cpuException(u32 code, u32 bd, bool tlb_refill)
 {
 	bool errLevel2, checkStatus;
 	u32 offset = 0;
@@ -117,7 +117,7 @@ __ri void cpuException(u32 code, u32 bd)
 		checkStatus = (cpuRegs.CP0.n.Status.b.BEV == 0); //  for TLB/general exceptions
 
 		if (((code & 0x7C) >= 0x8) && ((code & 0x7C) <= 0xC))
-			offset = 0x0; //TLB Refill
+			offset = tlb_refill ? 0x0 : 0x180; // TLB refill or invalid/modified exception
 		else if ((code & 0x7C) == 0x0)
 			offset = 0x200; //Interrupt
 		else

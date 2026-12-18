@@ -147,7 +147,7 @@ namespace vtlb_private
 	// ------------------------------------------------------------------------
 	// Prepares eax and ecx for Direct or Indirect operations.
 	//
-	static void DynGen_PrepRegs(int addr_reg, int value_reg, u32 sz, bool xmm)
+	static void DynGen_PrepRegs(int addr_reg, int value_reg, u32 sz, bool xmm, bool write)
 	{
 		_freeX86reg(arg1regd);
 		EE::Profiler.EmitMem(addr_reg);
@@ -177,7 +177,7 @@ namespace vtlb_private
 
 		xMOV(eax, arg1regd);
 		xSHR(eax, VTLB_PAGE_BITS);
-		xMOV(rax, ptrNative[xComplexAddress(arg3reg, vtlbdata.vmap, rax * wordsize)]);
+		xMOV(rax, ptrNative[xComplexAddress(arg3reg, write ? vtlbdata.wmap : vtlbdata.vmap, rax * wordsize)]);
 		xADD(arg1reg, rax);
 	}
 
@@ -287,6 +287,7 @@ static void DynGen_HandlerTest(const GenDirectFn& gen_direct, int mode, int bits
 	gen_direct();
 	xForwardJump8 done;
 	to_handler.SetTarget();
+	xMOV(ptr32[&cpuRegs.pc], pc);
 	xFastCall(GetIndirectDispatcherPtr(mode, szidx, sign));
 	done.SetTarget();
 }
@@ -399,7 +400,7 @@ int vtlb_DynGenReadNonQuad(u32 bits, bool sign, bool xmm, int addr_reg, vtlb_Rea
 	{
 		iFlushCall(FLUSH_FULLVTLB);
 
-		DynGen_PrepRegs(addr_reg, -1, bits, xmm);
+		DynGen_PrepRegs(addr_reg, -1, bits, xmm, false);
 		DynGen_HandlerTest([bits, sign]() { DynGen_DirectRead(bits, sign); }, 0, bits, sign && bits < 64);
 
 		if (!xmm)
@@ -544,6 +545,7 @@ int vtlb_DynGenReadNonQuad_Const(u32 bits, bool sign, bool xmm, u32 addr_const, 
 		else
 		{
 			iFlushCall(FLUSH_FULLVTLB);
+			xMOV(ptr32[&cpuRegs.pc], pc);
 			xFastCall(vmv.assumeHandlerGetRaw(szidx, false), paddr);
 
 			if (!xmm)
@@ -589,7 +591,7 @@ int vtlb_DynGenReadQuad(u32 bits, int addr_reg, vtlb_ReadRegAllocCallback dest_r
 	{
 		iFlushCall(FLUSH_FULLVTLB);
 
-		DynGen_PrepRegs(arg1regd.GetId(), -1, bits, true);
+		DynGen_PrepRegs(arg1regd.GetId(), -1, bits, true, false);
 		DynGen_HandlerTest([bits]() {DynGen_DirectRead(bits, false); },  0, bits);
 
 		const int reg = dest_reg_alloc ? dest_reg_alloc() : (_freeXMMreg(0), 0); // Handler returns in xmm0
@@ -643,6 +645,7 @@ int vtlb_DynGenReadQuad_Const(u32 bits, u32 addr_const, vtlb_ReadRegAllocCallbac
 
 		const int szidx = 4;
 		iFlushCall(FLUSH_FULLVTLB);
+		xMOV(ptr32[&cpuRegs.pc], pc);
 		xFastCall(vmv.assumeHandlerGetRaw(szidx, 0), paddr);
 
 		reg = dest_reg_alloc ? dest_reg_alloc() : (_freeXMMreg(0), 0);
@@ -715,7 +718,7 @@ void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg)
 	{
 		iFlushCall(FLUSH_FULLVTLB);
 
-		DynGen_PrepRegs(addr_reg, value_reg, sz, xmm);
+		DynGen_PrepRegs(addr_reg, value_reg, sz, xmm, true);
 		DynGen_HandlerTest([sz]() { DynGen_DirectWrite(sz); }, 1, sz);
 		return;
 	}
@@ -832,7 +835,7 @@ void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value_reg)
 	}
 #endif
 
-	auto vmv = vtlbdata.vmap[addr_const >> VTLB_PAGE_BITS];
+	auto vmv = vtlbdata.wmap[addr_const >> VTLB_PAGE_BITS];
 	if (!vmv.isHandler(addr_const))
 	{
 		auto ppf = vmv.assumePtr(addr_const);
@@ -901,6 +904,7 @@ void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value_reg)
 		}
 
 		iFlushCall(FLUSH_FULLVTLB);
+		xMOV(ptr32[&cpuRegs.pc], pc);
 
 		_freeX86reg(arg1regd);
 		xMOV(arg1regd, paddr);
@@ -965,6 +969,7 @@ void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, 
 #endif
 
 	u8* thunk = recBeginThunk();
+	xMOV(ptr32[&cpuRegs.pc], guest_pc);
 
 	// save regs
 	u32 num_gprs = 0;
@@ -1011,9 +1016,12 @@ void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, 
 		}
 	}
 
+	const u32 saved_pc = pc;
+	pc = guest_pc;
+
 	if (is_load)
 	{
-		DynGen_PrepRegs(address_register, -1, size_in_bits, is_xmm);
+		DynGen_PrepRegs(address_register, -1, size_in_bits, is_xmm, false);
 		DynGen_HandlerTest([size_in_bits, is_signed]() {DynGen_DirectRead(size_in_bits, is_signed); },  0, size_in_bits, is_signed && size_in_bits <= 32);
 
 		if (size_in_bits == 128)
@@ -1058,9 +1066,11 @@ void vtlb_DynBackpatchLoadStore(uptr code_address, u32 code_size, u32 guest_pc, 
 			}
 		}
 
-		DynGen_PrepRegs(address_register, data_register, size_in_bits, is_xmm);
+		DynGen_PrepRegs(address_register, data_register, size_in_bits, is_xmm, true);
 		DynGen_HandlerTest([size_in_bits]() { DynGen_DirectWrite(size_in_bits); }, 1, size_in_bits);
 	}
+
+	pc = saved_pc;
 
 	// restore regs
 	if (stack_size > 0)

@@ -350,6 +350,13 @@ struct R5900cpu
 	// resets, since TLB remaps affect more than just the code they contain (code that
 	// may reference the remapped blocks via memory loads/stores, for example).
 	void (*Clear)(u32 Addr, u32 Size);
+
+	// Update the JIT's virtual-PC lookup when an EE TLB page is mapped or unmapped.
+	void (*MapTLBPage)(u32 vaddr, u32 paddr);
+	void (*UnmapTLBPage)(u32 vaddr);
+
+	// Synchronously abort the current execution context after guest state has been committed.
+	void (*ExitExecutionImmediately)();
 };
 
 extern R5900cpu *Cpu;
@@ -397,9 +404,10 @@ extern uint intcInterrupt();
 extern uint dmacInterrupt();
 
 extern void cpuReset();
-extern void cpuException(u32 code, u32 bd);
+extern void cpuException(u32 code, u32 bd, bool tlb_refill = true);
 extern void cpuTlbMissR(u32 addr, u32 bd);
 extern void cpuTlbMissW(u32 addr, u32 bd);
+extern void cpuTlbFault(u32 addr, bool write, bool pc_is_current, bool branch_delay);
 extern void cpuTestHwInts();
 extern void cpuClearInt(uint n);
 extern void GoemonPreloadTlb();
