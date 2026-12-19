@@ -119,6 +119,8 @@ void recDI()
 	iHaveNoIdea.SetTarget();
 	xAND(eax, ~(u32)0x10000); // EIE
 	xMOV(ptr[&cpuRegs.CP0.n.Status], eax);
+	iFlushCall(FLUSH_INTERPRETER);
+	xFastCall(cpuSetNextEventDelta, 4);
 	inUserMode.SetTarget();
 }
 

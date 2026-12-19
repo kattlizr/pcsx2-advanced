@@ -222,28 +222,41 @@ namespace vtlb_private
 	}
 
 	// ------------------------------------------------------------------------
+	template <typename T>
+	static void DynGen_DirectWrite(uptr ptr, T value)
+	{
+		mmap_PrepareRamWrite(reinterpret_cast<const void*>(ptr));
+		*reinterpret_cast<T*>(ptr) = value;
+	}
+
+	static void __vectorcall DynGen_DirectWrite128(uptr ptr, __m128i value)
+	{
+		mmap_PrepareRamWrite(reinterpret_cast<const void*>(ptr));
+		std::memcpy(reinterpret_cast<void*>(ptr), &value, sizeof(value));
+	}
+
 	static void DynGen_DirectWrite(u32 bits)
 	{
 		switch (bits)
 		{
 			case 8:
-				xMOV(ptr[arg1reg], xRegister8(arg2regd));
+				xFastCall(reinterpret_cast<void*>(DynGen_DirectWrite<u8>));
 				break;
 
 			case 16:
-				xMOV(ptr[arg1reg], xRegister16(arg2regd));
+				xFastCall(reinterpret_cast<void*>(DynGen_DirectWrite<u16>));
 				break;
 
 			case 32:
-				xMOV(ptr[arg1reg], arg2regd);
+				xFastCall(reinterpret_cast<void*>(DynGen_DirectWrite<u32>));
 				break;
 
 			case 64:
-				xMOV(ptr[arg1reg], arg2reg);
+				xFastCall(reinterpret_cast<void*>(DynGen_DirectWrite<u64>));
 				break;
 
 			case 128:
-				xMOVAPS(ptr[arg1reg], xRegisterSSE::GetArgRegister(1, 0));
+				xFastCall(reinterpret_cast<void*>(DynGen_DirectWrite128));
 				break;
 		}
 	}
@@ -471,12 +484,18 @@ int vtlb_DynGenReadNonQuad(u32 bits, bool sign, bool xmm, int addr_reg, vtlb_Rea
 //   ecx - source address to read from
 //   Returns read value in eax.
 //
-// TLB lookup is performed in const, with the assumption that the COP0/TLB will clear the
-// recompiler if the TLB is changed.
-//
+// TLB-segment constants use the runtime path so ASID/TLB changes cannot leave a stale
+// host pointer embedded in compiled code. Static segments retain direct constant access.
 int vtlb_DynGenReadNonQuad_Const(u32 bits, bool sign, bool xmm, u32 addr_const, vtlb_ReadRegAllocCallback dest_reg_alloc)
 {
 	EE::Profiler.EmitConstMem(addr_const);
+	if (addr_const < 0x80000000 || addr_const >= 0xc0000000)
+	{
+		_freeX86reg(arg1regd);
+		xMOV(arg1regd, addr_const);
+		return vtlb_DynGenReadNonQuad(bits, sign, xmm, arg1regd.GetId(), dest_reg_alloc);
+	}
+
 	EmitRAMReadWait_Const(addr_const);
 
 	int x86_dest_reg;
@@ -620,13 +639,20 @@ int vtlb_DynGenReadQuad(u32 bits, int addr_reg, vtlb_ReadRegAllocCallback dest_r
 
 
 // ------------------------------------------------------------------------
-// TLB lookup is performed in const, with the assumption that the COP0/TLB will clear the
-// recompiler if the TLB is changed.
+// TLB-segment constants use the runtime path so ASID/TLB changes cannot leave a stale
+// host pointer embedded in compiled code. Static segments retain direct constant access.
 int vtlb_DynGenReadQuad_Const(u32 bits, u32 addr_const, vtlb_ReadRegAllocCallback dest_reg_alloc)
 {
 	pxAssert(bits == 128);
 
 	EE::Profiler.EmitConstMem(addr_const);
+	if (addr_const < 0x80000000 || addr_const >= 0xc0000000)
+	{
+		_freeX86reg(arg1regd);
+		xMOV(arg1regd, addr_const);
+		return vtlb_DynGenReadQuad(bits, arg1reg.GetId(), dest_reg_alloc);
+	}
+
 	EmitRAMReadWait_Const(addr_const);
 
 	int reg;
@@ -717,6 +743,7 @@ void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg)
 	if (!CHECK_FASTMEM || vtlb_IsFaultingPC(pc))
 	{
 		iFlushCall(FLUSH_FULLVTLB);
+		xMOV(ptr32[&cpuRegs.pc], pc);
 
 		DynGen_PrepRegs(addr_reg, value_reg, sz, xmm, true);
 		DynGen_HandlerTest([sz]() { DynGen_DirectWrite(sz); }, 1, sz);
@@ -775,11 +802,18 @@ void vtlb_DynGenWrite(u32 sz, bool xmm, int addr_reg, int value_reg)
 
 // ------------------------------------------------------------------------
 // Generates code for a store instruction, where the address is a known constant.
-// TLB lookup is performed in const, with the assumption that the COP0/TLB will clear the
-// recompiler if the TLB is changed.
+// Use the runtime path when Fastmem is disabled so direct RAM stores invalidate compiled code.
+// TLB-segment constants also require runtime translation to avoid stale host pointers.
 void vtlb_DynGenWrite_Const(u32 bits, bool xmm, u32 addr_const, int value_reg)
 {
 	EE::Profiler.EmitConstMem(addr_const);
+	if (!CHECK_FASTMEM || addr_const < 0x80000000 || addr_const >= 0xc0000000)
+	{
+		_freeX86reg(arg1regd);
+		xMOV(arg1regd, addr_const);
+		vtlb_DynGenWrite(bits, xmm, arg1regd.GetId(), value_reg);
+		return;
+	}
 
 #ifdef LOG_STORES
 	{

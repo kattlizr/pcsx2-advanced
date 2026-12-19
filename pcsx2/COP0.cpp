@@ -4,27 +4,25 @@
 #include "Common.h"
 #include "COP0.h"
 #include "EEMemoryTiming.h"
+#include "Memory.h"
 
-// Updates the CPU's mode of operation (either, Kernel, Supervisor, or User modes).
-// Currently the different modes are not implemented.
-// Given this function is called so much, it's commented out for now. (rama)
+// Updates the effective privilege mode. EXL and ERL force Kernel mode regardless of KSU.
 __ri void cpuUpdateOperationMode()
 {
-
-	//u32 value = cpuRegs.CP0.n.Status.val;
-
-	//if (value & 0x06 ||
-	//	(value & 0x18) == 0) { // Kernel Mode (KSU = 0 | EXL = 1 | ERL = 1)*/
-	//	memSetKernelMode();	// Kernel memory always
-	//} else { // User Mode
-	//	memSetUserMode();
-	//}
+	const auto& status = cpuRegs.CP0.n.Status;
+	if (status.b.EXL || status.b.ERL || status.b.KSU == 0 || status.b.KSU == 3)
+		memSetKernelMode();
+	else if (status.b.KSU == 1)
+		memSetSupervisorMode();
+	else
+		memSetUserMode();
 }
 
 void WriteCP0Status(u32 value)
 {
 	COP0_UpdatePCCR();
 	cpuRegs.CP0.n.Status.val = value;
+	cpuUpdateOperationMode();
 	cpuSetNextEventDelta(4);
 }
 
@@ -37,13 +35,13 @@ void WriteCP0EntryHi(u32 value)
 		return;
 	}
 
+	// Unmap the entries active under the old ASID, then install the entries
+	// active under the new ASID. The per-page callbacks update VTLB and recLUT.
 	for (int i = 0; i < 48; i++)
 		UnmapTLB(tlb[i], i, false);
 	cpuRegs.CP0.n.EntryHi = value;
 	for (int i = 0; i < 48; i++)
 		MapTLB(tlb[i], i);
-	if (Cpu->Reset)
-		Cpu->Reset();
 }
 
 void WriteCP0Config(u32 value)
@@ -347,7 +345,7 @@ void cpuTlbFault(u32 addr, bool write, bool pc_is_current, bool branch_delay)
 	}
 
 	u32 code = write ? EXC_CODE_TLBS : EXC_CODE_TLBL;
-	const bool refill = !matched;
+	const bool refill = !matched && addr != 0 && !cpuRegs.CP0.n.Status.b.EXL;
 	if (matched && valid && write && !dirty)
 		code = EXC_CODE_Mod;
 
@@ -487,9 +485,9 @@ void WriteTLB(int i)
 		cachedTlbs.count++;
 	}
 
+	// UnmapTLB() has removed the previous entry's virtual pages. Map the new
+	// valid pages without flushing unrelated compiled code.
 	MapTLB(tlb[i], i);
-	if (Cpu->Reset)
-		Cpu->Reset();
 }
 
 namespace R5900 {
@@ -755,14 +753,15 @@ cpuRegs.PERF.n.pccr, cpuRegs.PERF.n.pcr0, cpuRegs.PERF.n.pcr1, _Imm_ & 0x3F);*/
 
 #endif
 
+		const u32 return_pc = cpuRegs.CP0.n.Status.b.ERL ? cpuRegs.CP0.n.ErrorEPC : cpuRegs.CP0.n.EPC;
 		if (cpuRegs.CP0.n.Status.b.ERL)
 		{
-			cpuRegs.pc = cpuRegs.CP0.n.ErrorEPC;
+			cpuRegs.pc = return_pc;
 			cpuRegs.CP0.n.Status.b.ERL = 0;
 		}
 		else
 		{
-			cpuRegs.pc = cpuRegs.CP0.n.EPC;
+			cpuRegs.pc = return_pc;
 			cpuRegs.CP0.n.Status.b.EXL = 0;
 		}
 		cpuUpdateOperationMode();
@@ -776,8 +775,7 @@ cpuRegs.PERF.n.pccr, cpuRegs.PERF.n.pcr0, cpuRegs.PERF.n.pcr1, _Imm_ & 0x3F);*/
 			cpuRegs.CP0.n.Status.b.ERL || (cpuRegs.CP0.n.Status.b.KSU == 0))
 		{
 			cpuRegs.CP0.n.Status.b.EIE = 0;
-			// IRQs are disabled so no need to do a cpu exception/event test...
-			//cpuSetNextEventDelta();
+			cpuSetNextEventDelta(4);
 		}
 	}
 

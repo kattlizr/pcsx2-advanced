@@ -8,6 +8,7 @@
 #include "ps2/BiosTools.h"
 #include "R5900.h"
 #include "R3000A.h"
+#include "MemoryTypes.h"
 #include "ps2/pgif.h" // pgif init
 #include "VUmicro.h"
 #include "COP0.h"
@@ -107,7 +108,7 @@ __ri void cpuException(u32 code, u32 bd, bool tlb_refill)
 	bool errLevel2, checkStatus;
 	u32 offset = 0;
 
-    cpuRegs.branch = 0;		// Tells the interpreter that an exception occurred during a branch.
+	cpuRegs.branch = 0;		// Tells the interpreter that an exception occurred during a branch.
 	cpuRegs.CP0.n.Cause = code & 0xffff;
 
 	if(cpuRegs.CP0.n.Status.b.ERL == 0)
@@ -175,29 +176,27 @@ __ri void cpuException(u32 code, u32 bd, bool tlb_refill)
 	cpuUpdateOperationMode();
 }
 
-void cpuTlbMiss(u32 addr, u32 bd, u32 excode)
+static void cpuTlbMiss(u32 addr, u32 bd, bool write)
 {
+	const u32 exc_code = write ? EXC_CODE_TLBS : EXC_CODE_TLBL;
+
 	// Avoid too much spamming on the interpreter
 	if (Cpu != &intCpu || IsDebugBuild) {
-		Console.Error("cpuTlbMiss pc:%x, cycl:%llx, addr: %x, status=%x, code=%x",
-				cpuRegs.pc, cpuRegs.cycle, addr, cpuRegs.CP0.n.Status.val, excode);
+		Console.Error("cpuTlbMiss pc:%x, cycl:%llx, addr: %x, status=%x, ExcCode=%u",
+				cpuRegs.pc, cpuRegs.cycle, addr, cpuRegs.CP0.n.Status.val, exc_code >> EXC_CODE__SHIFT);
 	}
 
-	cpuRegs.CP0.n.BadVAddr = addr;
-	cpuRegs.CP0.n.Context &= 0xFF80000F;
-	cpuRegs.CP0.n.Context |= (addr >> 9) & 0x007FFFF0;
-	cpuRegs.CP0.n.EntryHi = (addr & 0xFFFFE000) | (cpuRegs.CP0.n.EntryHi & 0x1FFF);
-
-	cpuRegs.pc -= 4;
-	cpuException(excode, bd);
+	cpuTlbFault(addr, write, false, bd);
 }
 
-void cpuTlbMissR(u32 addr, u32 bd) {
-	cpuTlbMiss(addr, bd, EXC_CODE_TLBL);
+void cpuTlbMissR(u32 addr, u32 bd)
+{
+	cpuTlbMiss(addr, bd, false);
 }
 
-void cpuTlbMissW(u32 addr, u32 bd) {
-	cpuTlbMiss(addr, bd, EXC_CODE_TLBS);
+void cpuTlbMissW(u32 addr, u32 bd)
+{
+	cpuTlbMiss(addr, bd, true);
 }
 
 // sets a branch test to occur some time from an arbitrary starting point.
@@ -359,12 +358,14 @@ static __fi void _cpuTestPERF()
 // them out.  Exceptions while the exception handler is active (EIE), or exceptions of any
 // level other than 0 are ignored here.
 
-static bool cpuIntsEnabled(int Interrupt)
+static bool cpuIntsEnabled(u32 pendingIP)
 {
-	bool IntType = !!(cpuRegs.CP0.n.Status.val & Interrupt); //Choose either INTC or DMAC, depending on what called it
+	const u32 status = cpuRegs.CP0.n.Status.val;
+	if ((status & 0x10007) != 0x10001)
+		return false;
 
-	return IntType && cpuRegs.CP0.n.Status.b.EIE && cpuRegs.CP0.n.Status.b.IE &&
-		!cpuRegs.CP0.n.Status.b.EXL && (cpuRegs.CP0.n.Status.b.ERL == 0);
+	// pendingIP contains the currently asserted hardware Cause.IP lines.
+	return (pendingIP & status & 0xff00) != 0;
 }
 
 // Shared portion of the branch test, called from both the Interpreter

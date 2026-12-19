@@ -33,10 +33,26 @@ static __fi bool WriteFifoToEE()
 
 	const u32 transfer_size = static_cast<u32>(readSize) << 4;
 	const u32 transfer_addr = sif0ch.madr & ~0xFu;
+	const bool kseg = (transfer_addr >= 0x80000000 && transfer_addr < 0xc0000000);
+	const u32 physical_addr = kseg ? (transfer_addr & 0x1fffffff) : transfer_addr;
+	const bool physical_ram = physical_addr < Ps2MemSize::ExposedRam &&
+		(transfer_addr < Ps2MemSize::ExposedRam || kseg);
 	const bool tlb_segment = (transfer_addr < 0x80000000 || transfer_addr >= 0xc0000000);
-	if (tlb_segment)
+	if (physical_ram)
 	{
-		if (!vtlb_IsVirtualWriteMapped(transfer_addr, transfer_size))
+		const u64 physical_end = static_cast<u64>(physical_addr) + transfer_size;
+		const u64 segment_end = (transfer_addr >= 0xa0000000) ? 0xc0000000 :
+			(transfer_addr >= 0x80000000) ? 0xa0000000 : Ps2MemSize::ExposedRam;
+		if (physical_end > Ps2MemSize::ExposedRam || static_cast<u64>(transfer_addr) + transfer_size > segment_end)
+		{
+			DevCon.Error("Write Fifo to EE: physical RAM destination range is invalid at %08X", transfer_addr);
+			return false;
+		}
+	}
+
+	if (physical_ram || tlb_segment)
+	{
+		if (tlb_segment && !physical_ram && !vtlb_IsVirtualWriteMapped(transfer_addr, transfer_size))
 		{
 			DevCon.Error("Write Fifo to EE: TLB destination is unmapped or read-only at %08X", transfer_addr);
 			return false;
@@ -46,7 +62,7 @@ static __fi bool WriteFifoToEE()
 		sif0.fifo.read(transfer_buffer, readSize << 2);
 		if (!vtlb_memSafeWriteBytes(transfer_addr, transfer_buffer, transfer_size))
 		{
-			DevCon.Error("Write Fifo to EE: TLB destination became unavailable at %08X", transfer_addr);
+			DevCon.Error("Write Fifo to EE: destination became unavailable at %08X", transfer_addr);
 			return false;
 		}
 	}

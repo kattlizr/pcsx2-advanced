@@ -589,7 +589,11 @@ static void recError(u32 error)
 		case 0:
 			if (cpuRegs.pc < 0x80000000 || cpuRegs.pc >= 0xc0000000)
 			{
-				cpuTlbFault(cpuRegs.pc, false, true, cpuRegs.branch);
+				const u32 fault_pc = cpuRegs.pc;
+				// cpuTlbMissR adjusts the current PC back by one instruction before
+				// cpuException records EPC. The dispatcher PC is already the faulting PC.
+				cpuRegs.pc = fault_pc + 4;
+				cpuTlbMissR(fault_pc, 0);
 				recExitExecution();
 				return;
 			}
@@ -2814,32 +2818,47 @@ StartRecomp:
 	pxAssert((pc - startpc) >> 2 <= 0xffff);
 	s_pCurBlockEx->size = (pc - startpc) >> 2;
 
-	if (HWADDR(pc) <= Ps2MemSize::ExposedRam)
+	const u32 block_size = pc - startpc;
+	const uptr source_ptr = reinterpret_cast<uptr>(vtlb_GetDirectPtr(startpc));
+	const uptr main_ptr = reinterpret_cast<uptr>(eeMem->Main);
+	if (source_ptr >= main_ptr && source_ptr - main_ptr <= Ps2MemSize::ExposedRam &&
+		block_size <= Ps2MemSize::ExposedRam - (source_ptr - main_ptr))
 	{
-		BASEBLOCKEX* oldBlock;
-		int i;
-
-		i = recBlocks.LastIndex(HWADDR(pc) - 4);
-		while ((oldBlock = recBlocks[i--]))
+		const u32 physical_start = static_cast<u32>(source_ptr - main_ptr);
+		const u32 physical_end = physical_start + block_size;
+		u8 block_copy[0x1000];
+		if (block_size <= sizeof(block_copy) && vtlb_memSafeReadBytes(startpc, block_copy, block_size))
 		{
-			if (oldBlock == s_pCurBlockEx)
-				continue;
-			if (oldBlock->startpc >= HWADDR(pc))
-				continue;
-			if ((oldBlock->startpc + oldBlock->size * 4) <= HWADDR(startpc))
-				break;
+			BASEBLOCKEX* oldBlock;
+			int i;
 
-			if (memcmp(&recRAMCopy[oldBlock->startpc], PSM(oldBlock->startpc),
-					oldBlock->size * 4))
+			i = recBlocks.LastIndex(physical_end - 4);
+			while ((oldBlock = recBlocks[i--]))
 			{
-				recClear(startpc, (pc - startpc) / 4);
-				s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
-				pxAssert(s_pCurBlockEx->startpc == HWADDR(startpc));
-				break;
-			}
-		}
+				if (oldBlock == s_pCurBlockEx)
+					continue;
+				if (oldBlock->startpc >= physical_end)
+					continue;
 
-		memcpy(&recRAMCopy[HWADDR(startpc)], PSM(startpc), pc - startpc);
+				const u32 old_block_size = oldBlock->size * 4;
+				const u64 old_block_end = static_cast<u64>(oldBlock->startpc) + old_block_size;
+				if (old_block_end <= physical_start)
+					break;
+
+				const void* old_block_ptr = vtlb_GetPhyPtr(oldBlock->startpc);
+				if (old_block_ptr && oldBlock->startpc <= Ps2MemSize::ExposedRam &&
+					old_block_size <= Ps2MemSize::ExposedRam - oldBlock->startpc &&
+					std::memcmp(&recRAMCopy[oldBlock->startpc], old_block_ptr, old_block_size) != 0)
+				{
+					recClear(startpc, (pc - startpc) / 4);
+					s_pCurBlockEx = recBlocks.Get(HWADDR(startpc));
+					pxAssert(s_pCurBlockEx->startpc == HWADDR(startpc));
+					break;
+				}
+			}
+
+			std::memcpy(&recRAMCopy[physical_start], block_copy, block_size);
+		}
 	}
 
 	s_pCurBlock->SetFnptr((uptr)recPtr);

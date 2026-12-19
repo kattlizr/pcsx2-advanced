@@ -245,6 +245,16 @@ RETURNS_R128 vtlb_memRead128(u32 mem)
 	}
 }
 
+static void vtlb_PrepareDirectRamWrite(uptr ptr, u32 size)
+{
+	const uptr end = ptr + size;
+	for (uptr current = ptr; current < end;)
+	{
+		mmap_PrepareRamWrite(reinterpret_cast<const void*>(current));
+		current += std::min<uptr>(VTLB_PAGE_SIZE - (current & VTLB_PAGE_MASK), end - current);
+	}
+}
+
 template <typename DataType>
 void vtlb_memWrite(u32 addr, DataType data)
 {
@@ -276,7 +286,9 @@ void vtlb_memWrite(u32 addr, DataType data)
 			}
 		}
 
-		*reinterpret_cast<DataType*>(vmv.assumePtr(addr)) = data;
+		const uptr ptr = vmv.assumePtr(addr);
+		vtlb_PrepareDirectRamWrite(ptr, sizeof(DataType));
+		*reinterpret_cast<DataType*>(ptr) = data;
 	}
 	else
 	{
@@ -303,7 +315,9 @@ void TAKES_R128 vtlb_memWrite128(u32 mem, r128 value)
 			}
 		}
 
-		r128_store_unaligned((void*)vmv.assumePtr(mem), value);
+		const uptr ptr = vmv.assumePtr(mem);
+		vtlb_PrepareDirectRamWrite(ptr, sizeof(value));
+		r128_store_unaligned(reinterpret_cast<void*>(ptr), value);
 	}
 	else
 	{
@@ -416,8 +430,33 @@ bool vtlb_memSafeWriteBytes(u32 mem, const void* src, u32 size)
 	if (size == 0)
 		return true;
 
-	// Validate the full range before writing, so an unmapped/read-only later page cannot
-	// leave a partially completed transfer.
+	const bool kseg = (mem >= 0x80000000 && mem < 0xc0000000);
+	const u32 physical_address = kseg ? (mem & 0x1fffffff) : mem;
+	if ((mem < Ps2MemSize::ExposedRam || kseg) && physical_address < Ps2MemSize::ExposedRam)
+	{
+		const u64 physical_end = static_cast<u64>(physical_address) + size;
+		const u64 virtual_end = static_cast<u64>(mem) + size;
+		const u64 segment_end = (mem >= 0xa0000000) ? 0xc0000000 :
+			(mem >= 0x80000000) ? 0xa0000000 : Ps2MemSize::ExposedRam;
+		if (physical_end > Ps2MemSize::ExposedRam || virtual_end > segment_end)
+			return false;
+
+		// DMA uses physical RAM, bypassing guest TLB write permissions. Remove JIT
+		// write protection before touching any destination page.
+		for (u32 offset = 0; offset < size;)
+		{
+			const u32 page_offset = (physical_address + offset) & VTLB_PAGE_MASK;
+			const u32 chunk = std::min(VTLB_PAGE_SIZE - page_offset, size - offset);
+			mmap_PrepareRamWrite(&eeMem->Main[physical_address + offset]);
+			offset += chunk;
+		}
+
+		std::memcpy(&eeMem->Main[physical_address], src, size);
+		return true;
+	}
+
+	// Validate the full virtual range before writing, so an unmapped/read-only later
+	// page cannot leave a partially completed transfer.
 	if (!vtlb_IsVirtualWriteMapped(mem, size))
 		return false;
 
@@ -554,30 +593,40 @@ void GoemonUnloadTlb(u32 key)
 	}
 }
 
-// Generates a tlbMiss Exception
+// Generates a TLB miss/invalid/modified exception. mode is 0 for reads and 1 for writes.
 static __ri void vtlb_Miss(u32 addr, u32 mode)
 {
 	if (EmuConfig.Gamefixes.GoemonTlbHack)
 		GoemonTlbMissDebug();
 
+	const bool write = (mode != 0);
 	const bool tlb_segment = (addr < 0x80000000 || addr >= 0xc0000000);
 	if (tlb_segment)
 	{
 		const bool interpreter = Cpu == &intCpu;
-		cpuTlbFault(addr, mode != 0, !interpreter, cpuRegs.branch);
 		if (interpreter)
+		{
+			if (write)
+				cpuTlbMissW(addr, cpuRegs.branch);
+			else
+				cpuTlbMissR(addr, cpuRegs.branch);
 			Cpu->CancelInstruction();
-		else if (Cpu->ExitExecutionImmediately)
-			Cpu->ExitExecutionImmediately();
+		}
 		else
-			Cpu->ExitExecution();
+		{
+			cpuTlbFault(addr, write, true, cpuRegs.branch);
+			if (Cpu->ExitExecutionImmediately)
+				Cpu->ExitExecutionImmediately();
+			else
+				Cpu->ExitExecution();
+		}
 		return;
 	}
 
 	// Preserve the legacy handling for unmapped addresses outside TLB segments.
 	if (Cpu == &intCpu)
 	{
-		if (mode)
+		if (write)
 			cpuTlbMissW(addr, cpuRegs.branch);
 		else
 			cpuTlbMissR(addr, cpuRegs.branch);
@@ -586,7 +635,7 @@ static __ri void vtlb_Miss(u32 addr, u32 mode)
 		return;
 	}
 
-	const std::string message(fmt::format("TLB Miss, pc=0x{:x} addr=0x{:x} [{}]", cpuRegs.pc, addr, mode ? "store" : "load"));
+	const std::string message(fmt::format("TLB Miss, pc=0x{:x} addr=0x{:x} [{}]", cpuRegs.pc, addr, write ? "store" : "load"));
 	if (EmuConfig.Cpu.Recompiler.PauseOnTLBMiss)
 	{
 		// Pause, let the user try to figure out what went wrong in the debugger.
@@ -1595,8 +1644,11 @@ void mmap_PrepareRamWrite(const void* ptr)
 		return;
 
 	const u32 offset = static_cast<u32>(address - main_start);
-	if (m_PageProtectInfo[offset >> __pageshift].Mode == ProtMode_Write)
+	vtlb_PageProtectionInfo& page = m_PageProtectInfo[offset >> __pageshift];
+	if (page.Mode == ProtMode_Write)
 		mmap_ClearCpuBlock(offset);
+	else if (page.Mode == ProtMode_Manual)
+		Cpu->Clear(page.ReverseRamMap, __pagesize);
 }
 
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)

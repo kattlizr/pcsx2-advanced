@@ -246,16 +246,19 @@ void memSetExtraMemMode(bool mode)
 	Ps2MemSize::ExposedIopRam = mode ? Ps2MemSize::TotalIopRam: Ps2MemSize::IopRam;
 }
 
-void memSetKernelMode() {
-	//Do something here
+void memSetKernelMode()
+{
 	MemMode = 0;
 }
 
-void memSetSupervisorMode() {
+void memSetSupervisorMode()
+{
+	MemMode = 1;
 }
 
-void memSetUserMode() {
-
+void memSetUserMode()
+{
+	MemMode = 2;
 }
 
 // These regs are related to DEV9 and DVE stuff, we don't have to go crazy with this, but this sucks less than the original code
