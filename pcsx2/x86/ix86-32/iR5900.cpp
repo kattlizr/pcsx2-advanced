@@ -2767,6 +2767,12 @@ StartRecomp:
 		g_pCurInstInfo = s_pInstCache;
 		while (!g_branch && pc < s_nEndBlock)
 		{
+			if (pc == 0x8002B5D0)
+			{
+				iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
+				xFastCall(reinterpret_cast<void*>(cpuDumpLinuxLogBuffer), pc);
+			}
+
 #ifdef DUMP_BLOCKS
 			if (dump_block)
 			{

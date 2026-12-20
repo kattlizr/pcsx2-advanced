@@ -35,6 +35,63 @@
 
 using namespace R5900;	// for R5900 disasm tools
 
+void cpuDumpLinuxLogBuffer(u32 pc)
+{
+	static bool triggered = false;
+	if (triggered || pc != 0x8002B5D0)
+		return;
+
+	triggered = true;
+
+	constexpr u32 scan_start = 0x00180000;
+	constexpr u32 scan_end = 0x00260000;
+	constexpr char marker[] = "Linux version";
+	constexpr size_t marker_length = sizeof(marker) - 1;
+
+	Console.WriteLn("[PSBBN] EE reached cpu_idle at 0x%08X; scanning physical RAM for Linux log buffer.", pc);
+
+	if (!eeMem || scan_end > sizeof(eeMem->Main))
+	{
+		Console.WriteLn("[PSBBN] Linux log scan unavailable: EE RAM is not initialized or range is invalid.");
+		return;
+	}
+
+	u32 marker_offset = scan_end;
+	for (u32 offset = scan_start; offset + marker_length <= scan_end; offset++)
+	{
+		if (std::memcmp(&eeMem->Main[offset], marker, marker_length) == 0)
+		{
+			marker_offset = offset;
+			break;
+		}
+	}
+
+	if (marker_offset == scan_end)
+	{
+		Console.WriteLn("[PSBBN] No \"Linux version\" marker found in physical RAM range 0x%08X-0x%08X.", scan_start, scan_end);
+		return;
+	}
+
+	const u32 dump_size = std::min<u32>(16 * 1024, sizeof(eeMem->Main) - marker_offset);
+	Console.WriteLn("[PSBBN] Found \"Linux version\" at physical 0x%08X; printing %u bytes:", marker_offset, dump_size);
+
+	constexpr u32 chunk_size = 256;
+	for (u32 offset = 0; offset < dump_size; offset += chunk_size)
+	{
+		const u32 chunk_length = std::min(chunk_size, dump_size - offset);
+		std::string text;
+		text.reserve(chunk_length);
+		for (u32 i = 0; i < chunk_length; i++)
+		{
+			const u8 ch = eeMem->Main[marker_offset + offset + i];
+			const bool is_readable = (ch >= 0x20 && ch <= 0x7e) || ch == '\n' || ch == '\r' || ch == '\t';
+			text.push_back(is_readable ? static_cast<char>(ch) : '.');
+		}
+
+		Console.WriteLn("[PSBBN log +0x%04X] %s", offset, text.c_str());
+	}
+}
+
 s32 EEsCycle;		// used to sync the IOP to the EE
 u64 EEoCycle;
 
@@ -180,10 +237,13 @@ static void cpuTlbMiss(u32 addr, u32 bd, bool write)
 {
 	const u32 exc_code = write ? EXC_CODE_TLBS : EXC_CODE_TLBL;
 
-	// Avoid too much spamming on the interpreter
-	if (Cpu != &intCpu || IsDebugBuild) {
+	// Avoid too much spamming on the interpreter, and cap recurring miss logs.
+	static u32 tlb_miss_log_count = 0;
+	if (tlb_miss_log_count < 10 && (Cpu != &intCpu || IsDebugBuild))
+	{
+		tlb_miss_log_count++;
 		Console.Error("cpuTlbMiss pc:%x, cycl:%llx, addr: %x, status=%x, ExcCode=%u",
-				cpuRegs.pc, cpuRegs.cycle, addr, cpuRegs.CP0.n.Status.val, exc_code >> EXC_CODE__SHIFT);
+			cpuRegs.pc, cpuRegs.cycle, addr, cpuRegs.CP0.n.Status.val, exc_code >> EXC_CODE__SHIFT);
 	}
 
 	cpuTlbFault(addr, write, false, bd);

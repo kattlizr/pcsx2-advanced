@@ -73,6 +73,7 @@ static bool s_ba_command_executing = false;
 static bool s_ba_error_detected = false;
 static u16 s_ba_current_reg = 0;
 static bool s_extra_memory = false;
+static bool s_kuseg_identity_mapped = false;
 
 namespace HostMemoryMap
 {
@@ -259,6 +260,22 @@ void memSetSupervisorMode()
 void memSetUserMode()
 {
 	MemMode = 2;
+}
+
+void memSwitchToTLBMode()
+{
+	if (!s_kuseg_identity_mapped)
+		return;
+
+	for (u32 vaddr = 0; vaddr < 0x20000000; vaddr += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
+	{
+		if (Cpu->UnmapTLBPage)
+			Cpu->UnmapTLBPage(vaddr);
+		EEMemoryTiming::ClearPage(vaddr);
+	}
+
+	vtlb_VMapUnmap(0, 0x20000000);
+	s_kuseg_identity_mapped = false;
 }
 
 // These regs are related to DEV9 and DVE stuff, we don't have to go crazy with this, but this sucks less than the original code
@@ -1151,6 +1168,7 @@ void memReset()
 	memSetKernelMode();
 
 	vtlb_VMap(0x00000000,0x00000000,0x20000000);
+	s_kuseg_identity_mapped = true;
 	vtlb_VMapUnmap(0x20000000,0x60000000);
 	for (u32 addr = 0; addr < Ps2MemSize::ExposedRam; addr += EEMemoryTiming::VIRTUAL_PAGE_SIZE)
 		EEMemoryTiming::SetPage(addr, addr, 3);

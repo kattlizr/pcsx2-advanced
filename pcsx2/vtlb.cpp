@@ -1362,6 +1362,8 @@ void vtlb_VMapUnmap(u32 vaddr, u32 size)
 		const VTLBVirtual unmapped = VTLBVirtual(VTLBPhysical::fromHandler(UnmappedVirtHandler), vaddr, vaddr);
 		vtlbdata.vmap[vaddr >> VTLB_PAGE_BITS] = unmapped;
 		vtlbdata.wmap[vaddr >> VTLB_PAGE_BITS] = unmapped;
+		if (vtlbdata.ppmap)
+			vtlbdata.ppmap[vaddr >> VTLB_PAGE_BITS] = vaddr;
 		vaddr += VTLB_PAGE_SIZE;
 		size -= VTLB_PAGE_SIZE;
 	}
@@ -1616,6 +1618,12 @@ void mmap_MarkCountedRamPage(u32 paddr)
 // offset - offset of address relative to psM.
 // All recompiled blocks belonging to the page are cleared, and any new blocks recompiled
 // from code residing in this page will use manual protection.
+static __fi void mmap_ClearRamCode(u32 paddr, u32 size)
+{
+	// Use the permanent KSEG0 alias: the low KUSEG alias may be unmapped in strict TLB mode.
+	Cpu->Clear(0x80000000 | paddr, size);
+}
+
 static __fi void mmap_ClearCpuBlock(uint offset)
 {
 	pxAssert(eeMem);
@@ -1630,7 +1638,7 @@ static __fi void mmap_ClearCpuBlock(uint offset)
 	HostSys::MemProtect(&eeMem->Main[rampage << __pageshift], __pagesize, PageAccess_ReadWrite());
 	vtlb_UpdateFastmemProtection(rampage << __pageshift, __pagesize, PageAccess_ReadWrite());
 	m_PageProtectInfo[rampage].Mode = ProtMode_Manual;
-	Cpu->Clear(m_PageProtectInfo[rampage].ReverseRamMap, __pagesize);
+	mmap_ClearRamCode(m_PageProtectInfo[rampage].ReverseRamMap, __pagesize);
 }
 
 void mmap_PrepareRamWrite(const void* ptr)
@@ -1648,7 +1656,7 @@ void mmap_PrepareRamWrite(const void* ptr)
 	if (page.Mode == ProtMode_Write)
 		mmap_ClearCpuBlock(offset);
 	else if (page.Mode == ProtMode_Manual)
-		Cpu->Clear(page.ReverseRamMap, __pagesize);
+		mmap_ClearRamCode(page.ReverseRamMap, __pagesize);
 }
 
 PageFaultHandler::HandlerResult PageFaultHandler::HandlePageFault(void* exception_pc, void* fault_address, bool is_write)

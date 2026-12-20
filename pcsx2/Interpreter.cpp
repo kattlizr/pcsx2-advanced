@@ -173,6 +173,7 @@ static void execI()
 #endif
 
 	const u32 pc = cpuRegs.pc;
+	cpuDumpLinuxLogBuffer(pc);
 	if (EmuConfig.Cpu.EnableEEInstructionCacheTiming)
 		cpuRegs.cycle += EEMemoryTiming::FetchInstruction(pc);
 	// We need to increase the pc before executing the memRead32. An exception could appears

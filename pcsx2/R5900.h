@@ -405,6 +405,7 @@ extern uint dmacInterrupt();
 
 extern void cpuReset();
 extern void cpuException(u32 code, u32 bd, bool tlb_refill = true);
+extern void cpuDumpLinuxLogBuffer(u32 pc);
 extern void cpuTlbMissR(u32 addr, u32 bd);
 extern void cpuTlbMissW(u32 addr, u32 bd);
 extern void cpuTlbFault(u32 addr, bool write, bool pc_is_current, bool branch_delay);

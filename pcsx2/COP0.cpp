@@ -345,7 +345,7 @@ void cpuTlbFault(u32 addr, bool write, bool pc_is_current, bool branch_delay)
 	}
 
 	u32 code = write ? EXC_CODE_TLBS : EXC_CODE_TLBL;
-	const bool refill = !matched && addr != 0 && !cpuRegs.CP0.n.Status.b.EXL;
+	const bool refill = !matched && !cpuRegs.CP0.n.Status.b.EXL;
 	if (matched && valid && write && !dirty)
 		code = EXC_CODE_Mod;
 
@@ -533,6 +533,7 @@ namespace COP0 {
 			cpuRegs.CP0.n.Index, cpuRegs.CP0.n.PageMask, cpuRegs.CP0.n.EntryHi,
 			cpuRegs.CP0.n.EntryLo0, cpuRegs.CP0.n.EntryLo1);
 
+		memSwitchToTLBMode();
 		UnmapTLB(tlb[j], j);
 		WriteTLB(j);
 	}
@@ -551,6 +552,7 @@ namespace COP0 {
 			cpuRegs.CP0.n.Random, cpuRegs.CP0.n.PageMask, cpuRegs.CP0.n.EntryHi,
 			cpuRegs.CP0.n.EntryLo0, cpuRegs.CP0.n.EntryLo1);
 
+		memSwitchToTLBMode();
 		UnmapTLB(tlb[j], j);
 		WriteTLB(j);
 	}
